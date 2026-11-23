@@ -1,4 +1,5 @@
 import subprocess
+import threading
 from pathlib import Path
 
 import httpx
@@ -77,7 +78,17 @@ def test_save_changed_note_rejected(vault, index_calls):
     pid = api.preview_note("最近都 11 點睡", None, "m")["id"]
     (vault / SLEEP).write_text("使用者改的", encoding="utf-8")
     r = api.save_note(pid)
-    assert not r["ok"] and "被改動過" in r["error"]
+    assert not r["ok"] and "被改動過" in r["error"] and "記下來" in r["error"] and "kb note" not in r["error"]
+
+
+def test_save_file_exists_is_expected_error(vault, index_calls, capsys):
+    api = Api(vault)
+    pid = api.preview_note("最近都 11 點睡", None, "m")["id"]
+    (vault / "inbox").mkdir()
+    (vault / "inbox" / f"{api._previews[pid].stamp}.md").write_text("已經有了", encoding="utf-8")
+    r = api.save_note(pid)
+    assert not r["ok"] and "檔案已經存在" in r["error"] and "未預期" not in r["error"]
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def test_save_ok_when_index_fails(vault, monkeypatch):
@@ -96,7 +107,13 @@ def test_preview_no_changes(vault, monkeypatch):
 def test_preview_non_local_refused(vault, monkeypatch):
     monkeypatch.setattr(kb.config, "LLM_BASE_URL", "https://api.example.com/v1")
     r = Api(vault).preview_note("x", None, "m")
-    assert not r["ok"] and "本機" in r["error"]
+    assert not r["ok"] and "本機" in r["error"] and "kb note" not in r["error"]
+
+
+def test_preview_lm_offline_message(vault, monkeypatch):
+    monkeypatch.setattr(kb.note, "propose", offline)
+    r = Api(vault).preview_note("x", None, "m")
+    assert r == {"ok": False, "error": f"連不上 LM Studio（{kb.config.LLM_BASE_URL}），請先在 LM Studio 的 Developer 頁面開啟 Server。"}
 
 
 def test_preview_failed_message(vault, monkeypatch):
@@ -145,3 +162,25 @@ def test_busy_rejects_second_write(vault, index_calls):
 def test_evaluate_missing_file(vault, tmp_path):
     r = Api(vault).evaluate(str(tmp_path / "無.yaml"), False, "m")
     assert not r["ok"] and "找不到題目檔" in r["error"]
+
+
+def test_import_file_writes_once(vault, index_calls, tmp_path):
+    src = tmp_path / "會議.txt"
+    src.write_text("今天討論了睡眠\n", encoding="utf-8")
+    api = Api(vault)
+    r = api.import_file(str(src))
+    assert r["ok"] and r["name"] == "會議.md" and index_calls == [1]
+    first = (vault / "imported" / "會議.md").read_text(encoding="utf-8")
+    assert "今天討論了睡眠" in first
+    src.write_text("改過的內容\n", encoding="utf-8")
+    r = api.import_file(str(src))
+    assert not r["ok"] and "已經存在" in r["error"] and index_calls == [1]
+    assert (vault / "imported" / "會議.md").read_text(encoding="utf-8") == first
+
+
+def test_api_holds_no_window_or_module(vault):
+    # pywebview 讓頁面用 getattr 走任何屬性路徑；Window、模組都能一路摸到 os.system
+    lock = type(threading.Lock())
+    api = Api(vault)
+    assert not [k for k in vars(api) if "window" in k.lower()]
+    assert all(isinstance(v, (str, dict, lock)) for v in vars(api).values()), vars(api)

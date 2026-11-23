@@ -1,8 +1,8 @@
 """給 pywebview 視窗的 JavaScript 呼叫的後端。前端傳來的值都要檢查；寫入的內容只存在 Python 端。
 
-注意：pywebview 會把 js_api 上公開的屬性一路展開給 JS，而且 JS 能用任何「a.b.c」路徑呼叫
-物件上的方法（底線開頭的也可以）。所以這裡不放 Path、Window 這類有危險方法的物件當屬性：
-vault 存成字串，視窗放在 _window。
+注意：pywebview 用 getattr 解析 JS 傳來的「a.b.c」路徑並呼叫，底線開頭的名稱也擋不住。
+所以 Api 的屬性只放字串、dict、鎖，不放 Path、Window、模組這類能一路摸到危險方法的物件；
+視窗要用時才在方法裡取得。
 """
 import functools
 import secrets
@@ -20,16 +20,25 @@ from kb import service
 # 這個檔案不能在最上層 import webview：測試不安裝 app 的套件
 
 
+EXPECTED = (service.KbError, ValueError, FileExistsError, openai.APIError)  # 訊息直接給使用者看，不印 traceback
+
+
 def _fail(error: str) -> dict:
     return {"ok": False, "error": error}
 
 
 def _error_text(err: Exception) -> str:
+    # service 把模型錯誤包成 ProposeFailed，原本的連線錯誤留在 __context__
+    if any(isinstance(e, openai.APIConnectionError) for e in (err, err.__cause__ or err.__context__)):
+        return f"連不上 LM Studio（{kb.config.LLM_BASE_URL}），請先在 LM Studio 的 Developer 頁面開啟 Server。"
     if isinstance(err, service.ProposeFailed):  # 它的 str() 提到 CLI 的 --model，app 用自己的說法
         return f"沒有寫入任何檔案。原因：{err.reason}\n可以換個說法重試，或換一個模型。"
-    if isinstance(err, openai.APIConnectionError):
-        return f"連不上 LM Studio（{kb.config.LLM_BASE_URL}），請先在 LM Studio 的 Developer 頁面開啟 Server。"
-    if isinstance(err, (service.KbError, ValueError, openai.APIError)):
+    # 下面兩個的 str() 提到 kb note 指令
+    if isinstance(err, service.ChangedSincePreview):
+        return "預覽之後這些筆記被改動過，沒有寫入任何檔案。請重新按一次「記下來」。"
+    if isinstance(err, service.NotLocal):
+        return "記筆記只能使用本機的模型，請把 LLM_BASE_URL 設為 localhost。"
+    if isinstance(err, EXPECTED):
         return str(err)
     return f"發生未預期的錯誤：{type(err).__name__}: {err}"
 
@@ -41,7 +50,7 @@ def _safe(fn):
         try:
             return fn(*args, **kwargs)
         except Exception as err:
-            if not isinstance(err, (service.KbError, ValueError, openai.APIError)):
+            if not isinstance(err, EXPECTED):
                 traceback.print_exc()  # 預期外的錯誤留下 traceback 方便除錯
             return _fail(_error_text(err))
     return wrapper
@@ -66,7 +75,6 @@ class Api:
         self.save_lock = threading.Lock()  # 正在寫檔時持有；關閉視窗時要等它
         self.busy_lock = threading.Lock()
         self._previews: dict[str, service.Preview] = {}
-        self._window = None  # 由 main 設定
 
     def _vault(self) -> Path:
         return Path(self._root)
@@ -187,7 +195,7 @@ class Api:
     def choose_file(self) -> dict:
         import webview
 
-        picked = self._window.create_file_dialog(webview.FileDialog.OPEN)  # OPEN_DIALOG 在 pywebview 6 已棄用
+        picked = webview.windows[0].create_file_dialog(webview.FileDialog.OPEN)  # OPEN_DIALOG 在 pywebview 6 已棄用
         return {"ok": True, "path": picked[0] if picked else None}
 
     @_safe

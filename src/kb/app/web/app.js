@@ -26,11 +26,17 @@ function el(tag, text, attrs) {
 
 /** 呼叫 Python；後端不會丟例外，這裡只防 pywebview 本身出錯。 */
 async function api(method, ...args) {
+  let r;
   try {
-    return await window.pywebview.api[method](...args);
+    r = await window.pywebview.api[method](...args);
   } catch (err) {
-    return { ok: false, error: "發生未預期的錯誤：" + err };
+    r = { ok: false, error: "發生未預期的錯誤：" + err };
   }
+  if (!r.ok && String(r.error).startsWith("連不上 LM Studio")) { // LM Studio 中途關掉：燈號和按鈕跟著變
+    state.lm = false;
+    sync();
+  }
+  return r;
 }
 
 /** 需要等待的呼叫：顯示「處理中…」，期間停用所有動作按鈕。 */
@@ -141,7 +147,7 @@ function buildSearch(section, title) {
     const question = q.value.trim();
     if (!question) return out.replaceChildren(el("p", "請先輸入問題。"));
     out.replaceChildren(el("p", "處理中…", { className: "muted" }));
-    const r = await busy("search", question, Math.max(1, Math.floor(Number(k.value)) || 5));
+    const r = await busy("search", question, Math.min(20, Math.max(1, Math.floor(Number(k.value)) || 5)));
     if (!r.ok) return out.replaceChildren(errorText(r.error));
     if (!r.top.length) return out.replaceChildren(el("p", "沒有找到相關的段落。"));
     const nodes = [list(r.top, (d) => noteLink(d.path, `${d.path}（${d.title}）`))];
@@ -265,6 +271,15 @@ async function start() {
   renderOverview(s);
   show("home");
   sync();
+  // 切回視窗時重新檢查 LM Studio；只更新燈號和模型，不重畫總覽（會蓋掉剛做完的矛盾檢查）
+  window.addEventListener("focus", async () => {
+    if (state.busy) return;
+    const s = await api("status");
+    if (!s.ok) return;
+    state.lm = s.lm;
+    renderModels(s);
+    sync();
+  });
 }
 
 // ---- 首頁 ----
@@ -426,6 +441,9 @@ function shortStamp(stamp) {
   const m = /^\d{4}-(\d\d)-(\d\d)-(\d\d)(\d\d)/.exec(stamp);
   return m ? `${m[1]}/${m[2]} ${m[3]}:${m[4]}` : stamp;
 }
+
+// 拖檔案進視窗時 WKWebView 預設會打開那個檔案、換掉整個 app 頁面
+for (const type of ["dragover", "drop"]) document.addEventListener(type, (e) => e.preventDefault());
 
 if (window.pywebview && window.pywebview.api && window.pywebview.api.status) start();
 else window.addEventListener("pywebviewready", start, { once: true });

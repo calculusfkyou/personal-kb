@@ -11,7 +11,7 @@ WEB = Path(__file__).parent / "web"
 def main() -> None:
     api = Api()
     # 不開本機連接埠：http_server=False，用 file:// 載入
-    api._window = webview.create_window(
+    webview.create_window(
         "kb",
         WEB.joinpath("index.html").as_uri(),
         js_api=api,
