@@ -52,3 +52,10 @@ def build_index() -> tuple[int, int, int]:
     if stale:
         col.delete(ids=stale)
     return len(chunks), len(new), len(stale)
+
+def pending_notes(vault: Path = VAULT) -> list[str]:
+    """還沒同步進索引的筆記路徑：有新段落、或索引裡還留著過期段落的。不呼叫模型。"""
+    now = {chunk_id(c.path, c.text): c.path for c in allowed(load_chunks(vault))}
+    got = collection(vault).get(include=["metadatas"])
+    old = {i: m["path"] for i, m in zip(got["ids"], got["metadatas"])}
+    return sorted({p for i, p in now.items() if i not in old} | {p for i, p in old.items() if i not in now})

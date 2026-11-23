@@ -263,3 +263,17 @@ def append_log(vault: Path, stamp: str, kinds: dict[str, str], imported_name: st
     lines += [f"- {kind} {page}" for page, kind in kinds.items()]
     with f.open("a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n\n")
+
+
+def recent_changes(vault: Path, limit: int = 10) -> list[dict]:
+    """解析 log.md 裡 append_log 寫的「- 新增/修改/刪除 頁面」行，最新的在前面。"""
+    f = vault / "log.md"
+    if not f.exists():
+        return []
+    out, stamp = [], ""
+    for line in f.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            stamp = line[3:].strip()
+        elif m := re.fullmatch(r"- (新增|修改|刪除) (.+)", line):
+            out.append({"stamp": stamp, "kind": m[1], "page": m[2]})
+    return out[::-1][:limit]

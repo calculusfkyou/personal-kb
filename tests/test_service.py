@@ -127,3 +127,58 @@ def test_convert_ok(vault, tmp_path):
     f.write_text("講義內容", encoding="utf-8")
     name, text = service.convert(vault, f)
     assert name == "講義.md" and "講義內容" in text
+
+
+# --- 總覽用的兩個查詢 ---
+import kb.index
+from kb.edit import append_log, recent_changes
+from kb.notes import load_chunks
+
+
+class FakeCol:
+    def __init__(self, items):  # items: [(id, path)]
+        self.items = items
+
+    def get(self, include=None):
+        return {"ids": [i for i, _ in self.items], "metadatas": [{"path": p} for _, p in self.items]}
+
+
+def two_notes(tmp_path):
+    for n in "ab":
+        f = tmp_path / f"notes/private/{n}.md"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(f"# {n}\n\n## 段\n- 內容 {n}\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_pending_notes_empty_index(tmp_path, monkeypatch):
+    v = two_notes(tmp_path)
+    monkeypatch.setattr(kb.index, "collection", lambda vault: FakeCol([]))
+    assert kb.index.pending_notes(v) == ["notes/private/a.md", "notes/private/b.md"]
+
+
+def test_pending_notes_up_to_date(tmp_path, monkeypatch):
+    v = two_notes(tmp_path)
+    items = [(kb.index.chunk_id(c.path, c.text), c.path) for c in load_chunks(v)]
+    monkeypatch.setattr(kb.index, "collection", lambda vault: FakeCol(items))
+    assert kb.index.pending_notes(v) == []
+
+
+def test_pending_notes_deleted_note(tmp_path, monkeypatch):
+    v = two_notes(tmp_path)
+    items = [(kb.index.chunk_id(c.path, c.text), c.path) for c in load_chunks(v)]
+    items.append(("old", "notes/private/gone.md"))
+    monkeypatch.setattr(kb.index, "collection", lambda vault: FakeCol(items))
+    assert kb.index.pending_notes(v) == ["notes/private/gone.md"]
+
+
+def test_recent_changes_order(tmp_path):
+    append_log(tmp_path, "2026-11-08-000000", {"a": "新增"}, None)
+    append_log(tmp_path, "2026-11-09-000000", {"b": "修改"}, "x.pdf")
+    got = recent_changes(tmp_path)
+    assert got[0] == {"stamp": "2026-11-09-000000", "kind": "修改", "page": "b"}
+    assert len(got) == 2
+
+
+def test_recent_changes_no_log(tmp_path):
+    assert recent_changes(tmp_path) == []
