@@ -80,6 +80,21 @@ uv run kb ask "我平常幾點睡？"
 
 `note`、`ask`、`lint`、`eval` 都可以用 `--model` 換成其他 LM Studio 的模型。
 
+## App（macOS Dock）
+
+把同樣的功能包成一個 Dock 上的 App（筆記、搜尋、問答、匯入、健檢、索引、評測），只能在 macOS 上用。
+
+```bash
+uv sync --extra app
+bash macos/build-app.sh          # 產生 ~/Applications/kb.app，把它拖到 Dock
+uv run --extra app kb-app        # 或從終端機直接開
+```
+
+- LM Studio 要自己先開，App 不會幫你啟動
+- App 以 alias 模式打包，連到專案原始碼：改程式不必重打包；但專案搬家，或刪除重建 `.venv` 之後，要重新執行 `build-app.sh`
+- 一樣讀取 `vault/`，`KB_VAULT` 可以指定其他 vault
+- App 不開任何網路連接埠，頁面只載入本機檔案
+
 ## 安全與隱私的設計
 
 - **確認前不寫入任何檔案**；取消、模型出錯、或預覽期間你在 Obsidian 改過筆記，都不會寫入
