@@ -2,7 +2,8 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:">
+<!-- pywebview 6 的 js_api 需要 'unsafe-eval'：它用 Function 建構式建立 API，回傳值也經過 evaluate_js 的 eval。我們自己的 JS 仍然絕對不能用 eval。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data:">
 <meta name="color-scheme" content="light dark">
 <title>kb</title>
 <link rel="stylesheet" href="app.css">

@@ -2,7 +2,7 @@
 from pathlib import Path
 
 WEB = Path(__file__).parent.parent / "src" / "kb" / "app" / "web"
-CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:"
+CSP = "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; img-src 'self' data:"
 
 
 def web_files(*suffixes: str) -> dict[str, str]:
