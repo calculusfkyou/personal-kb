@@ -7,11 +7,11 @@ const home = {}; // 首頁上之後要更新的元素
 // 每一頁一個 build 函式，收到自己的 <section>；新增頁面只要改這裡和寫一個函式
 const PAGES = [
   ["home", "首頁", buildHome],
-  ["search", "搜尋", placeholder],
-  ["import", "匯入", placeholder],
-  ["lint", "健檢", placeholder],
-  ["index", "索引", placeholder],
-  ["eval", "評估", placeholder],
+  ["search", "搜尋", buildSearch],
+  ["import", "匯入", buildImport],
+  ["lint", "健檢", buildLint],
+  ["index", "索引", buildIndex],
+  ["eval", "評估", buildEval],
 ];
 
 // ---- 共用的小工具 ----
@@ -129,8 +129,110 @@ function show(id) {
   }
 }
 
-function placeholder(section, title) {
-  section.append(el("h1", title), el("p", "這一頁還沒完成。", { className: "muted" }));
+// ---- 其他頁面 ----
+
+const LM_HINT = () => el("span", "請先在 LM Studio 開啟 Server", { className: "lm-hint" });
+
+function buildSearch(section, title) {
+  const q = el("input", null, { type: "text", placeholder: "輸入問題…" });
+  const k = el("input", null, { type: "number", min: 1, max: 20, value: 5, className: "k" });
+  const out = el("div");
+  const go = async () => {
+    const question = q.value.trim();
+    if (!question) return out.replaceChildren(el("p", "請先輸入問題。"));
+    out.replaceChildren(el("p", "處理中…", { className: "muted" }));
+    const r = await busy("search", question, Math.max(1, Math.floor(Number(k.value)) || 5));
+    if (!r.ok) return out.replaceChildren(errorText(r.error));
+    if (!r.top.length) return out.replaceChildren(el("p", "沒有找到相關的段落。"));
+    const nodes = [list(r.top, (d) => noteLink(d.path, `${d.path}（${d.title}）`))];
+    if (r.extra.length) nodes.push(el("h3", "順著連結帶進來的筆記"), list(r.extra, (d) => noteLink(d.path, `${d.path}（${d.title}）`)));
+    out.replaceChildren(...nodes);
+  };
+  q.onkeydown = (e) => { if (e.key === "Enter" && !state.busy && state.lm) go(); };
+  const row = el("div", null, { className: "row" });
+  row.append(q, el("label", "筆數："), k, action("搜尋", go, "lm"), LM_HINT());
+  section.append(el("h1", title), row, out);
+}
+
+function buildImport(section, title) {
+  const out = el("div");
+  const go = async () => {
+    const f = await api("choose_file");
+    if (!f.ok) return out.replaceChildren(errorText(f.error));
+    if (!f.path) return;
+    out.replaceChildren(el("p", "處理中…", { className: "muted" }));
+    const r = await busy("import_file", f.path);
+    if (!r.ok) return out.replaceChildren(errorText(r.error));
+    out.replaceChildren(el("p", `已匯入：imported/${r.name}`), el("p", r.index, { className: "muted" }));
+    refresh();
+  };
+  const row = el("div", null, { className: "row" });
+  row.append(action("選擇檔案…", go, "lm"), LM_HINT());
+  section.append(el("h1", title), el("p", "把檔案轉成 Markdown 放進 imported/，再自動更新索引。", { className: "muted" }), row, out);
+}
+
+function buildLint(section, title) {
+  const box = el("input", null, { type: "checkbox", id: "lint-llm" });
+  const label = el("label");
+  label.append(box, " 加上 LLM 檢查（比較慢）");
+  const out = el("div");
+  const go = async () => {
+    out.replaceChildren(el("p", "處理中…", { className: "muted" }));
+    const r = await busy("lint", box.checked, state.model);
+    if (!r.ok) return out.replaceChildren(errorText(r.error));
+    const nodes = [];
+    if (r.notice) nodes.push(el("p", r.notice, { className: "notice" }));
+    nodes.push(el("h3", `健檢：${r.issues.length} 個問題`));
+    nodes.push(r.issues.length ? list(r.issues, (i) => document.createTextNode(i)) : el("p", "沒有發現問題。", { className: "muted" }));
+    out.replaceChildren(...nodes);
+  };
+  // 勾了 LLM 檢查才需要模型；沒勾的程式檢查在 LM Studio 沒開時也能用
+  const run = action("開始健檢", go);
+  const gate = () => { run.dataset.lm = box.checked ? "1" : ""; sync(); };
+  box.onchange = gate;
+  const row = el("div", null, { className: "row" });
+  row.append(label, run, LM_HINT());
+  section.append(el("h1", title), row, out);
+}
+
+function buildIndex(section, title) {
+  const out = el("div");
+  const go = async () => {
+    out.replaceChildren(el("p", "處理中…", { className: "muted" }));
+    const r = await busy("update_index");
+    if (!r.ok) return out.replaceChildren(errorText(r.error));
+    out.replaceChildren(el("p", `共 ${r.total} 個段落：新增 ${r.new}、刪除 ${r.stale}`));
+    refresh();
+  };
+  const row = el("div", null, { className: "row" });
+  row.append(action("更新索引", go, "lm"), LM_HINT());
+  section.append(el("h1", title), row, out);
+}
+
+function buildEval(section, title) {
+  let path = null;
+  const chip = el("span", "使用預設題目檔 eval/questions.yaml", { className: "file" });
+  const box = el("input", null, { type: "checkbox" });
+  const label = el("label");
+  label.append(box, " 也檢查回答");
+  const out = el("div");
+  const pick = async () => {
+    const f = await api("choose_file");
+    if (!f.ok) return flash(f.error);
+    if (!f.path) return;
+    path = f.path;
+    chip.textContent = path.split("/").pop();
+    chip.title = path;
+  };
+  const go = async () => {
+    out.replaceChildren(el("p", "處理中…", { className: "muted" }));
+    const r = await busy("evaluate", path, box.checked, state.model);
+    if (!r.ok) return out.replaceChildren(errorText(r.error));
+    out.replaceChildren(...r.lines.map((line) => el("div", line)));
+  };
+  const row = el("div", null, { className: "row" });
+  row.append(el("button", "選題目檔…", { onclick: pick }), chip, label, action("開始評估", go, "lm"), LM_HINT());
+  section.append(el("h1", title), row, out);
 }
 
 /** 模型選單：所有頁面共用；清單是空的（LM Studio 沒開）時只放預設模型。 */
