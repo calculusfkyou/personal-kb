@@ -94,7 +94,7 @@ def note(
     from kb import service
 
     try:
-        p = service.preview_note(VAULT, request, file, model)
+        p = service.preview_note(VAULT, request, file, model, notify=typer.echo)
     except service.KbError as err:
         typer.echo(str(err))
         raise typer.Exit(1)

@@ -1,6 +1,7 @@
 import pytest
 
 import kb.config
+import kb.service as service
 import kb.note
 from kb.edit import Edit
 from kb.service import (ChangedSincePreview, ConvertError, NotLocal, ProposeFailed, preview_note, save_note)
@@ -83,3 +84,46 @@ def test_preview_style_notice(vault, monkeypatch):
     monkeypatch.setattr(kb.note, "propose", lambda *a, **k: [Edit("append", "style.md", "- 用條列", section="寫作偏好")])
     p = preview_note(vault, "x", None, "m")
     assert any("style.md" in n for n in p.notices)
+
+
+def _long_file(tmp_path):
+    f = tmp_path / "長.txt"
+    f.write_text("字" * (kb.note.MAX_ATTACH_CHARS + 1), encoding="utf-8")
+    return f
+
+
+def test_preview_attachment_notice_via_notify(vault, tmp_path, monkeypatch):
+    got = []
+    p = preview_note(vault, "x", _long_file(tmp_path), "m", notify=got.append)
+    assert len(got) == 1 and "附加檔案太長" in got[0]
+    assert not any("附加檔案太長" in n for n in p.notices)
+
+    got.clear()
+    monkeypatch.setattr(kb.note, "propose", lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
+    (vault / "imported").mkdir(exist_ok=True)
+    with pytest.raises(ProposeFailed):
+        preview_note(vault, "x", _long_file(tmp_path), "m", notify=got.append)
+    assert len(got) == 1
+
+
+def test_cli_attachment_notice_before_diff(vault, tmp_path, monkeypatch):
+    import kb.cli
+    from typer.testing import CliRunner
+
+    monkeypatch.setattr(kb.cli, "VAULT", vault)
+    r = CliRunner().invoke(kb.cli.app, ["note", "x", "--file", str(_long_file(tmp_path))], input="n\n")
+    assert 0 <= r.output.index("附加檔案太長") < r.output.index("+- 11 點睡")
+
+
+def test_service_lint_non_local_hint(vault, monkeypatch):
+    monkeypatch.setattr(kb.config, "LLM_BASE_URL", "https://api.example.com/v1")
+    issues, hint = service.lint(vault, True, "m")
+    assert hint == "LLM 檢查只能使用本機的模型，這次只做程式檢查。"
+    assert isinstance(issues, list)
+
+
+def test_convert_ok(vault, tmp_path):
+    f = tmp_path / "講義.txt"
+    f.write_text("講義內容", encoding="utf-8")
+    name, text = service.convert(vault, f)
+    assert name == "講義.md" and "講義內容" in text

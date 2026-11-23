@@ -1,4 +1,5 @@
 """CLI 和 app 共用的流程：安全檢查只有這一份。錯誤訊息是可直接顯示給使用者的中文。"""
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,8 +60,9 @@ def _snapshot(vault: Path, paths) -> dict[str, str | None]:
     return {p: (vault / p).read_text(encoding="utf-8") if (vault / p).is_file() else None for p in paths}
 
 
-def preview_note(vault: Path, request: str, file: Path | None, model: str) -> Preview | None:
-    """產生預覽，不寫入任何檔案；沒有修改時回傳 None。"""
+def preview_note(vault: Path, request: str, file: Path | None, model: str, *,
+                 notify: Callable[[str], None] | None = None) -> Preview | None:
+    """產生預覽，不寫入任何檔案；沒有修改時回傳 None。給 notify 時，附件太長的提醒會在呼叫模型前立刻送出。"""
     from datetime import datetime
 
     import openai
@@ -76,7 +78,11 @@ def preview_note(vault: Path, request: str, file: Path | None, model: str) -> Pr
     imported = convert(vault, file) if file else None
     notices = []
     if imported and len(imported[1]) > note_mod.MAX_ATTACH_CHARS:
-        notices.append(f"附加檔案太長，AI 只會整理前 {note_mod.MAX_ATTACH_CHARS} 字。")
+        msg = f"附加檔案太長，AI 只會整理前 {note_mod.MAX_ATTACH_CHARS} 字。"
+        if notify:
+            notify(msg)
+        else:
+            notices.append(msg)
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     try:
         edits = note_mod.propose(vault, request, imported[1] if imported else None, model)
