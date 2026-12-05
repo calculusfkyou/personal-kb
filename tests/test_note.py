@@ -62,7 +62,7 @@ def test_note_bad_json_writes_nothing(vault, monkeypatch):
 
 
 def test_note_invalid_edit_writes_nothing(vault, monkeypatch):
-    monkeypatch.setattr(kb.note, "propose", lambda *a, **k: [Edit("create", "notes/shared/x.md", "x", summary="s")])
+    monkeypatch.setattr(kb.note, "propose", lambda *a, **k: [Edit("create", "inbox/x.md", "x", summary="s")])
     before = snapshot(vault)
     result = runner.invoke(kb.cli.app, ["note", "x"])
     assert result.exit_code != 0 and "不允許的路徑" in result.output
@@ -130,8 +130,63 @@ def test_propose_parses_edits(monkeypatch):
     assert kb.note.propose(Path("."), "x", None, "m") == [Edit("append", SLEEP, "- a", section="作息")]
 
 
+def test_diary_section_is_today(monkeypatch):
+    from datetime import date
+
+    def e(page, section):
+        return {"action": "append", "page": page, "content": "- 下雨", "section": section, "old": "", "summary": ""}
+    fake = {"edits": [e("日記.md", "<today>"), e("./日記.md", "今日記錄"), e(SLEEP, "作息"), e("a/日記.md", "日記")]}
+    monkeypatch.setattr(kb.note, "build_user", lambda *a: "")
+    monkeypatch.setattr(kb.note, "chat_json", lambda *a, **k: fake)
+    today = date.today().isoformat()
+    assert [x.section for x in kb.note.propose(Path("."), "x", None, "m")] == [today, today, "作息", "日記"]
+
+
+def test_build_user_has_today(monkeypatch, tmp_path):
+    from datetime import date
+
+    monkeypatch.setattr(kb.note, "search", lambda q: ([], []))
+    user = kb.note.build_user(tmp_path, "今天下雨", None)
+    assert f"<today>{date.today().isoformat()}</today>\n\n要求：今天下雨" in user
+
+
 def test_propose_rejects_wrong_shape(monkeypatch):
     monkeypatch.setattr(kb.note, "build_user", lambda *a: "")
     monkeypatch.setattr(kb.note, "chat_json", lambda *a, **k: {"edits": [{"wrong": 1}]})
     with pytest.raises(ValueError):
         kb.note.propose(Path("."), "x", None, "m")
+
+
+def test_diary_create_becomes_append(monkeypatch, tmp_path):
+    from datetime import date
+
+    from kb.edit import plan_changes
+    fake = {"edits": [{"action": "create", "page": "日記.md", "content": "# 日記\n\n- 今天整天下雨。",
+                       "section": "", "old": "", "summary": "日常"}]}
+    monkeypatch.setattr(kb.note, "build_user", lambda *a: "")
+    monkeypatch.setattr(kb.note, "chat_json", lambda *a, **k: fake)
+    today = date.today().isoformat()
+    edits = kb.note.propose(tmp_path, "記在日記：今天整天下雨", None, "m")
+    assert edits == [Edit("append", "日記.md", "- 今天整天下雨。", section=today, summary="日常")]
+    new = plan_changes(tmp_path, edits, "inbox/S")["日記.md"]
+    assert f"# 日記\n\n## {today}\n- 今天整天下雨。（來源：[[inbox/S]]）" in new
+    (tmp_path / "日記.md").write_text("# 日記\n\n## 2026-01-01\n- 舊的\n", encoding="utf-8")
+    new = plan_changes(tmp_path, edits, "inbox/S")["日記.md"]
+    assert new.index("- 舊的") < new.index(f"## {today}\n- 今天整天下雨。")
+
+
+def test_diary_strips_model_date_heading(tmp_path):
+    from kb.edit import plan_changes
+    today = "2026-12-05"
+    create = kb.note.diary(Edit("create", "日記.md", f"# 日記\n\n## {today}\n#運動\n- 下雨"), today)
+    append = kb.note.diary(Edit("append", "日記.md", f"## {today}\n- 爬山", section="x"), today)
+    assert create == Edit("append", "日記.md", "#運動\n- 下雨", section=today)
+    assert append == Edit("append", "日記.md", "- 爬山", section=today)
+    new = plan_changes(tmp_path, [create], "inbox/S")["日記.md"]
+    assert new.count(f"## {today}") == 1
+
+
+def test_build_user_truncates_index(monkeypatch, tmp_path):
+    monkeypatch.setattr(kb.note, "search", lambda q: ([], []))
+    (tmp_path / "index.md").write_text("a" * (kb.note.MAX_INDEX_CHARS + 100), encoding="utf-8")
+    assert "a" * kb.note.MAX_INDEX_CHARS + "\n</index>" in kb.note.build_user(tmp_path, "x", None)

@@ -46,3 +46,19 @@ def test_allowed_filters_private_for_remote():
     assert allowed(chunks, "http://localhost:1234/v1") == chunks
     assert allowed(chunks, "https://api.example.com/v1") == [{"private": False}]
     assert [c.path for c in allowed(objs, "https://api.example.com/v1")] == ["notes/shared/b.md"]
+
+
+def test_search_ignores_ids_added_while_embedding(monkeypatch):
+    import kb.search
+
+    class Col:  # 讀完段落清單之後，背景索引加了 new
+        def get(self, include):
+            return {"ids": ["a"], "documents": ["睡眠 11 點"], "metadatas": [{"path": "睡眠.md"}]}
+
+        def query(self, **k):
+            return {"ids": [["new", "a"]]}
+    monkeypatch.setattr(kb.search, "collection", Col)
+    monkeypatch.setattr(kb.search, "embed", lambda texts: [[0.0]])
+    monkeypatch.setattr(kb.search, "load_links", lambda: {})
+    top, _ = kb.search.search("睡眠")
+    assert [d["id"] for d in top] == ["a"]

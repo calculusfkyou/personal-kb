@@ -4,7 +4,7 @@ from pathlib import Path
 
 from kb.edit import clean, same_line
 from kb.llm import allowed, chat_json
-from kb.notes import is_private, link_targets, load_links, md_files, split_frontmatter
+from kb.notes import is_note, is_private, link_targets, load_links, md_files, split_frontmatter
 from kb.search import search
 
 GROUP_SIZE = 3  # 每組最多幾篇相關筆記一起交給 LLM
@@ -44,7 +44,7 @@ LINT_SYSTEM = """你負責檢查使用者的筆記裡，有沒有互相矛盾或
 
 
 def note_files(vault: Path) -> list[tuple[Path, str]]:
-    return [(f, rel) for f, rel in md_files(vault) if rel.startswith("notes/")]
+    return [(f, rel) for f, rel in md_files(vault) if is_note(rel)]
 
 
 def program_checks(vault: Path) -> list[str]:
@@ -82,7 +82,7 @@ def groups(vault: Path) -> list[tuple[str, ...]]:
         top, _ = search(f.stem)
         # 索引可能過期（筆記剛被刪掉、還沒 kb index），只留下還存在的檔案
         related = [d["path"] for d in top
-                   if d["path"].startswith("notes/") and d["path"] != rel and (vault / d["path"]).is_file()]
+                   if is_note(d["path"]) and d["path"] != rel and (vault / d["path"]).is_file()]
         group = tuple(sorted({rel, *list(dict.fromkeys(related))[: GROUP_SIZE - 1]}))
         if len(group) > 1 and group not in seen:
             seen.append(group)

@@ -10,3 +10,5 @@ __pycache__/
 /examples/
 /eval/
 本地LLM速查.md
+/macos/build/
+/macos/dist/

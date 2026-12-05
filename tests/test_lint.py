@@ -49,6 +49,14 @@ def test_attachment_links_not_broken(vault):
     assert broken == ["失效連結：notes/private/圖.md → [[沒有.png]]"]
 
 
+def test_top_level_notes_checked_imported_not(vault):
+    write(vault, "日記.md", "沒有連結")
+    write(vault, "imported/講義.md", "沒有連結 [[不存在的]]")
+    issues = program_checks(vault)
+    assert any("孤兒" in i and "日記.md" in i for i in issues)
+    assert not any("講義" in i for i in issues)
+
+
 def fake_search(results):
     return lambda q, k=5: ([{"path": p} for p in results.get(q, [])], [])
 

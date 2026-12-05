@@ -9,7 +9,9 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 # LM Studio 不檢查 api_key，但 openai 套件規定一定要填。
 # trust_env=False：不使用 HTTP_PROXY 等環境變數，以免筆記經過代理伺服器送出去
-client = OpenAI(base_url=LLM_BASE_URL, api_key="lm-studio", http_client=DefaultHttpxClient(trust_env=False))
+# follow_redirects=False：只檢查了起始位址是本機，跟著重新導向就可能把筆記送到別處
+client = OpenAI(base_url=LLM_BASE_URL, api_key="lm-studio",
+                http_client=DefaultHttpxClient(trust_env=False, follow_redirects=False))
 
 
 def is_local(base_url: str) -> bool:

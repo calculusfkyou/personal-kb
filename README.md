@@ -32,17 +32,18 @@
 ```
 
 ```
-vault/
-├── notes/
-│   ├── private/      ← 私人筆記：AI 只能修改這裡
-│   └── shared/       ← 可分享的筆記：只有你能手動編輯
+vault/                ← 任何資料夾都可以，例如你原本的 Obsidian vault
+├── 日記.md           ← 和其他筆記無關的日常小事，依日期分段
+├── 任何資料夾/*.md    ← 筆記：放在哪裡都可以，AI 可以修改
 ├── inbox/            ← 每次對 AI 說的原話（AI 寫的每一行都會連回這裡）
-├── imported/         ← PDF、Word、PPT 等轉成的 Markdown
+├── imported/         ← PDF、Word、PPT 等轉成的 Markdown（可以搜尋，但不算筆記，AI 不會改）
 ├── style.md          ← 寫作偏好：AI 寫筆記前都會讀
 ├── index.md          ← 程式產生的目錄
 ├── log.md            ← 程式產生的變動紀錄
 └── .trash/           ← AI 刪除的筆記，不會永久刪除
 ```
+
+vault 裡所有的 `.md` 都算筆記，除了 `inbox/`、`imported/`、`.` 開頭的資料夾或檔案（`.obsidian`、`.trash`），和最上層的 `index.md`、`log.md`、`style.md`。只有 `notes/shared/` 底下的筆記算可分享（模型不在本機時只會送出這些），其他一律當作私人。
 
 ## 需求
 
@@ -57,13 +58,13 @@ vault/
 
 ```bash
 uv sync
-mkdir -p vault/notes/private vault/notes/shared
+mkdir vault
 uv run kb note "最近都 11 點睡"
 uv run kb index
 uv run kb ask "我平常幾點睡？"
 ```
 
-預設讀取專案根目錄的 `vault/`，用 Obsidian 的「開啟資料夾作為 vault」打開它。`KB_VAULT` 可以指定其他 vault 資料夾，每個 vault 有各自的搜尋索引。
+用哪個 vault 的優先順序：環境變數 `KB_VAULT` > `data/settings.json` 的 `"vault"`（App 的「換 vault…」會寫這裡）> 專案根目錄的 `vault/`。CLI 和 App 讀同一份設定，空的資料夾也可以直接當 vault。每個 vault 有各自的搜尋索引。用 Obsidian 的「開啟資料夾作為 vault」打開它。
 
 ## 指令
 
@@ -80,10 +81,25 @@ uv run kb ask "我平常幾點睡？"
 
 `note`、`ask`、`lint`、`eval` 都可以用 `--model` 換成其他 LM Studio 的模型。
 
+## App（macOS Dock）
+
+把同樣的功能包成一個 Dock 上的 App（筆記、搜尋、問答、匯入、健檢、索引；評估只在 CLI），只能在 macOS 上用。另外有一個只能看、不能改的「筆記」頁，右上角的「?」是使用說明。
+
+```bash
+uv sync --extra app
+bash macos/build-app.sh          # 產生 ~/Applications/kb.app，把它拖到 Dock
+uv run --extra app kb-app        # 或從終端機直接開
+```
+
+- LM Studio 要自己先開，App 不會幫你啟動
+- App 以 alias 模式打包，連到專案原始碼：改程式不必重打包；但專案搬家，或刪除重建 `.venv` 之後，要重新執行 `build-app.sh`
+- 右上角顯示目前的 vault，按「換 vault…」選另一個資料夾（例如原本的 Obsidian vault），之後 CLI 也會用它；有設定 `KB_VAULT` 時不能換（`KB_VAULT` 只在從終端機啟動時有效）
+- App 不開任何網路連接埠，頁面只載入本機檔案
+
 ## 安全與隱私的設計
 
 - **確認前不寫入任何檔案**；取消、模型出錯、或預覽期間你在 Obsidian 改過筆記，都不會寫入
-- AI 只能透過四種結構化動作修改筆記（新建、在段落後追加、替換一行、刪除整篇），**只能動 `notes/private/` 和 `style.md`**，任何一項不合格就整批拒絕
+- AI 只能透過四種結構化動作修改筆記（新建、在段落後追加、替換一行、刪除整篇），**只能動筆記和 `style.md`**（不能動 `inbox/`、`imported/`、`index.md`、`log.md`、`.` 開頭的路徑、vault 外面的檔案），任何一項不合格就整批拒絕
 - 來源連結由程式加上，不讓模型自己寫；`index.md`、`log.md` 由程式產生
 - 刪除的筆記移到 `.trash/`
 - 所有送出筆記內容的地方都會檢查模型位址：不是 localhost 時排除私人內容（`note` 拒絕執行，`lint` 只做不需要模型的檢查）；不使用系統的 HTTP proxy 設定

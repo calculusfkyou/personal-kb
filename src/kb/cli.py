@@ -13,7 +13,7 @@ app = typer.Typer(help="個人知識庫", no_args_is_help=True)
 @app.callback()
 def main():
     if not VAULT.is_dir():
-        typer.echo(f"找不到 vault 資料夾：{VAULT}\n第一次使用請先建立：mkdir -p vault/notes/private vault/notes/shared")
+        typer.echo(f"找不到 vault 資料夾：{VAULT}\n請先建立這個資料夾（空的也可以），或用 KB_VAULT 指定其他資料夾。")
         raise typer.Exit(1)
 
 
@@ -68,29 +68,16 @@ def ask(question: str, model: str = CHAT_MODEL):
     typer.echo("\n參考的筆記：" + "、".join(sorted({d["path"] for d in docs})))
 
 
-def convert(file: Path) -> tuple[str, str]:
-    """把檔案轉成 md，回傳 (imported/ 裡的檔名, 內容)；已存在或讀不到文字時結束。"""
-    from markitdown import MarkItDown
-
-    name = f"{file.stem}.md"
-    if (VAULT / "imported" / name).exists():
-        typer.echo(f"imported/{name} 已經存在，請先刪除或改名再匯入")
-        raise typer.Exit(1)
-    try:
-        text = MarkItDown().convert(str(file)).text_content or ""
-    except Exception as err:  # markitdown 對各種格式會丟出不同的例外
-        typer.echo(f"無法轉換這個檔案：{err}")
-        raise typer.Exit(1)
-    if not text.strip():
-        typer.echo("讀不到任何文字，可能是掃描檔")
-        raise typer.Exit(1)
-    return name, text
-
-
 @app.command(name="import")
 def import_file(file: Path = typer.Argument(..., exists=True, dir_okay=False)):
     """把 PDF、Word、PPT 等檔案轉成 md，放進 vault/imported/。"""
-    name, text = convert(file)
+    from kb.service import ConvertError, convert
+
+    try:
+        name, text = convert(VAULT, file)
+    except ConvertError as err:
+        typer.echo(str(err))
+        raise typer.Exit(1)
     out = VAULT / "imported" / name
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
@@ -104,52 +91,28 @@ def note(
     model: str = CHAT_MODEL,
 ):
     """請 AI 新增、修改或刪除筆記；先顯示差異，確認後才生效。"""
-    from datetime import datetime
+    from kb import service
+    from kb.edit import SaveError
 
-    import openai
-
-    import kb.config
-    from kb import note as note_mod
-    from kb.edit import EditError, plan_changes, render_diff, save
-    from kb.llm import is_local
-
-    if not is_local(kb.config.LLM_BASE_URL):  # 說明和筆記都是私人資料，只能送到本機
-        typer.echo("kb note 只能使用本機的模型，請把 LLM_BASE_URL 設為 localhost")
-        raise typer.Exit(1)
-
-    imported = convert(file) if file else None
-    if imported and len(imported[1]) > note_mod.MAX_ATTACH_CHARS:
-        typer.echo(f"附加檔案太長，AI 只會整理前 {note_mod.MAX_ATTACH_CHARS} 字。")
-    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     try:
-        edits = note_mod.propose(VAULT, request, imported[1] if imported else None, model)
-        changes = plan_changes(VAULT, edits, f"inbox/{stamp}")
-    except (EditError, ValueError, openai.APIError) as err:
-        typer.echo(f"沒有寫入任何檔案。原因：{err}\n可以換個說法重試，或用 --model 換成其他模型。")
+        p = service.preview_note(VAULT, request, file, model, notify=typer.echo)
+    except service.KbError as err:
+        typer.echo(str(err))
         raise typer.Exit(1)
-
-    if not changes:
+    if p is None:
         typer.echo("AI 認為不需要修改任何筆記，沒有寫入任何檔案。")
         return
-    def snapshot() -> dict[str, str | None]:
-        return {p: (VAULT / p).read_text(encoding="utf-8") if (VAULT / p).is_file() else None for p in changes}
-
-    before = snapshot()
-    typer.echo(render_diff(VAULT, changes))
+    typer.echo(p.diff)
     # 差異很長時前面會被捲出畫面，確認前再列一次總覽
-    kinds = {p: "刪除" if new is None else ("修改" if before[p] is not None else "新增") for p, new in changes.items()}
-    typer.echo("\n總覽：" + "、".join(f"{k} {p}" for p, k in kinds.items()))
-    if "style.md" in changes:
-        typer.echo("注意：這次會修改 style.md，它會影響之後每一次 AI 寫的筆記。")
+    typer.echo("\n總覽：" + "、".join(f"{k} {path}" for path, k in p.kinds.items()))
+    for n in p.notices:
+        typer.echo(n)
     if not typer.confirm("存檔？"):
         typer.echo("已取消，沒有任何檔案被改動。")
         return
-    if snapshot() != before:  # 預覽期間在 Obsidian 改過，直接寫入會蓋掉剛剛的修改
-        typer.echo("預覽之後這些筆記被改動過，沒有寫入任何檔案。請重新執行 kb note。")
-        raise typer.Exit(1)
     try:
-        save(VAULT, changes, request, stamp, imported)
-    except FileExistsError as err:
+        service.save_note(VAULT, p)
+    except (service.ChangedSincePreview, FileExistsError, SaveError) as err:
         typer.echo(str(err))
         raise typer.Exit(1)
     typer.echo("已存檔。記得執行 kb index，搜尋才會找到新的內容。")
@@ -174,20 +137,9 @@ def lint(
     model: str = CHAT_MODEL,
 ):
     """健檢筆記：孤兒筆記、失效連結、沒有摘要、互相矛盾。只產生報告，不修改任何檔案。"""
-    import openai
+    from kb import service
 
-    import kb.config
-    from kb.lint import llm_checks, program_checks
-    from kb.llm import is_local
-
-    issues = program_checks(VAULT)
-    if not no_llm:
-        if not is_local(kb.config.LLM_BASE_URL):
-            typer.echo("LLM 檢查只能使用本機的模型，這次只做程式檢查。")
-        else:
-            try:
-                issues += llm_checks(VAULT, model)
-            except (ValueError, openai.APIError) as err:
-                issues.append(f"（LLM 檢查失敗，只顯示程式檢查的結果：{err}）")
-    issues = list(dict.fromkeys(issues))  # 同一組矛盾可能在不同分組裡各被找到一次
+    issues, hint = service.lint(VAULT, not no_llm, model)
+    if hint:
+        typer.echo(hint)
     typer.echo("\n".join(f"- {i}" for i in issues) if issues else "沒有發現問題。")

@@ -16,6 +16,14 @@ dependencies = [
 
 [project.scripts]
 kb = "kb.cli:app"
+kb-app = "kb.app.main:main"
+
+[project.optional-dependencies]
+app = [
+    "py2app>=0.28.10",
+    "pywebview>=6.2.1",
+    "setuptools>=84.2.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]

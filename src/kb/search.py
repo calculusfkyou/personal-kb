@@ -37,6 +37,7 @@ def search(question: str, k: int = TOP_K) -> tuple[list[dict], list[dict]]:
     # 語意：向量
     n = min(CANDIDATES, len(data["ids"]))
     vec_rank = col.query(query_embeddings=embed([question]), n_results=n, include=[])["ids"][0]
+    vec_rank = [i for i in vec_rank if i in docs]  # 等向量時背景索引可能剛加了新段落，docs 裡沒有
 
     top = [docs[i] for i in rrf(bm25_rank, vec_rank)[:k]]
     return top, expand(top, docs)
