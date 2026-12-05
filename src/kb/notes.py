@@ -1,17 +1,19 @@
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
-from kb.config import MAX_CHUNK_CHARS, VAULT
+import kb.config
+from kb.config import MAX_CHUNK_CHARS
 
 # [[睡眠]]、[[睡眠|別名]]、[[睡眠#作息]] 都只取「睡眠」
 LINK_RE = re.compile(r"\[\[([^\]|#]+)")
 
-# 只有這些資料夾會建立索引；inbox、index.md、log.md、style.md、.trash 都不建
-INDEXED = ("notes/", "imported/")
+# 不算筆記的最上層資料夾和檔案；比對時不分大小寫，因為 macOS 的檔案系統不分（Inbox/ 就是 inbox/）
+NOT_NOTES_DIRS = ("inbox", "imported")
+NOT_NOTES_FILES = ("index.md", "log.md", "style.md")
 
 FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 
@@ -44,10 +46,33 @@ def is_private(path: str) -> bool:
     return not path.startswith("notes/shared/")
 
 
-def md_files(vault: Path = VAULT):
+def in_folder(rel: str, folder: str) -> bool:
+    """rel 在 vault 最上層的 folder/ 底下（不分大小寫）。"""
+    return rel.casefold().startswith(folder + "/")
+
+
+def is_note(rel: str) -> bool:
+    """vault 裡的所有 .md 都是筆記，除了 . 開頭的路徑、inbox/、imported/，和最上層的 index.md、log.md、style.md。
+    索引、搜尋、健檢、index.md、App 的筆記頁、AI 能改哪些檔案，全部用這個判斷。"""
+    p = PurePosixPath(rel)
+    return (p.suffix == ".md" and not p.is_absolute()
+            and not any(part.startswith(".") for part in p.parts)  # 也擋掉 ..、.obsidian、.trash
+            and not any(in_folder(p.as_posix(), d) for d in NOT_NOTES_DIRS)
+            and p.as_posix().casefold() not in NOT_NOTES_FILES)
+
+
+def is_indexed(rel: str) -> bool:
+    """筆記和匯入的檔案會建立索引；inbox、index.md、log.md、style.md、.trash 都不建。"""
+    return is_note(rel) or in_folder(rel, "imported")
+
+
+def md_files(vault: Path | None = None):
+    vault = vault or kb.config.VAULT  # 呼叫時才讀：App 執行中可以換 vault
+    real = vault.resolve()
     for f in sorted(vault.rglob("*.md")):
         rel = f.relative_to(vault).as_posix()
-        if not rel.startswith("."):  # 跳過 .obsidian、.trash
+        # 跳過 .obsidian、.trash 和 symlink：連到 vault 外會讀到外面的檔案，連到私人筆記會被當成可分享
+        if not rel.startswith(".") and f.is_file() and f.resolve() == real / rel:
             yield f, rel
 
 
@@ -80,10 +105,10 @@ def pack(lines: list[str], limit: int):
         yield buf.strip()
 
 
-def load_chunks(vault: Path = VAULT) -> list[Chunk]:
+def load_chunks(vault: Path | None = None) -> list[Chunk]:
     chunks = []
     for f, rel in md_files(vault):
-        if not rel.startswith(INDEXED):
+        if not is_indexed(rel):
             continue
         mtime = f.stat().st_mtime
         for heading, lines in split_sections(split_frontmatter(f.read_text(encoding="utf-8"))[1]):
@@ -98,12 +123,12 @@ def link_targets(text: str) -> list[str]:
     return [t.strip() for t in LINK_RE.findall(text)]
 
 
-def load_links(vault: Path = VAULT) -> dict[str, set[str]]:
+def load_links(vault: Path | None = None) -> dict[str, set[str]]:
     """雙向連結表：筆記名 → 相連的筆記名（連出去、連進來都算）。"""
     # shortcut: 用檔名當筆記名，兩個資料夾有同名筆記時會混在一起
     graph = defaultdict(set)
     for f, rel in md_files(vault):
-        if not rel.startswith(INDEXED):  # index.md 連到每一篇，算進來就沒有孤兒筆記了
+        if not is_indexed(rel):  # index.md 連到每一篇，算進來就沒有孤兒筆記了
             continue
         for target in link_targets(f.read_text(encoding="utf-8")):
             # [[inbox/xxx]] 和 [[xxx]] 視為同一個；不用 .stem，以免「v1.0 計畫」被截成「v1」

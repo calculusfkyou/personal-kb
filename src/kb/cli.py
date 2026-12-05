@@ -13,7 +13,7 @@ app = typer.Typer(help="個人知識庫", no_args_is_help=True)
 @app.callback()
 def main():
     if not VAULT.is_dir():
-        typer.echo(f"找不到 vault 資料夾：{VAULT}\n第一次使用請先建立：mkdir -p vault/notes/private vault/notes/shared")
+        typer.echo(f"找不到 vault 資料夾：{VAULT}\n請先建立這個資料夾（空的也可以），或用 KB_VAULT 指定其他資料夾。")
         raise typer.Exit(1)
 
 
@@ -92,6 +92,7 @@ def note(
 ):
     """請 AI 新增、修改或刪除筆記；先顯示差異，確認後才生效。"""
     from kb import service
+    from kb.edit import SaveError
 
     try:
         p = service.preview_note(VAULT, request, file, model, notify=typer.echo)
@@ -111,7 +112,7 @@ def note(
         return
     try:
         service.save_note(VAULT, p)
-    except (service.ChangedSincePreview, FileExistsError) as err:
+    except (service.ChangedSincePreview, FileExistsError, SaveError) as err:
         typer.echo(str(err))
         raise typer.Exit(1)
     typer.echo("已存檔。記得執行 kb index，搜尋才會找到新的內容。")

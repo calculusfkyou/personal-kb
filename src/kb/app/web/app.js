@@ -1,17 +1,18 @@
 "use strict";
 // 筆記、差異、回答、錯誤一律經過 textContent 顯示：視窗裡的 JS 能呼叫存檔，內容不能變成程式碼。
 
-const state = { lm: false, busy: false, file: null, model: "", preview: null };
+const state = { lm: false, loaded: null, busy: false, file: null, model: "", preview: null, vault: "", vaultLocked: false };
 const home = {}; // 首頁上之後要更新的元素
 
 // 每一頁一個 build 函式，收到自己的 <section>；新增頁面只要改這裡和寫一個函式
 const PAGES = [
   ["home", "首頁", buildHome],
+  ["notes", "筆記", buildNotes],
   ["search", "搜尋", buildSearch],
   ["import", "匯入", buildImport],
   ["lint", "健檢", buildLint],
   ["index", "索引", buildIndex],
-  ["eval", "評估", buildEval],
+  ["help", "使用說明", buildHelp, "hidden"], // 不在左邊列表，從右上角的「?」打開
 ];
 
 // ---- 共用的小工具 ----
@@ -46,6 +47,7 @@ async function busy(method, ...args) {
   const r = await api(method, ...args);
   state.busy = false;
   sync();
+  checkLm(); // 用過模型之後 LM Studio 可能剛把它載入
   return r;
 }
 
@@ -64,8 +66,14 @@ function sync() {
   for (const h of document.querySelectorAll(".lm-hint")) h.hidden = state.lm;
   const light = document.getElementById("light");
   if (!light) return;
-  light.className = state.lm ? "on" : "off";
-  light.textContent = state.lm ? "LM Studio 已連線" : "LM Studio 未連線";
+  // loaded 是 null：查不到載入狀態（不是 LM Studio），只顯示已連線
+  const idle = state.lm && state.loaded && !state.loaded.includes(state.model);
+  light.className = !state.lm ? "off" : idle ? "idle" : "on";
+  light.textContent = !state.lm ? "LM Studio Server 沒開"
+    : !state.loaded ? "LM Studio 已連線"
+    : idle ? "已連線・模型未載入" : "已連線・模型已載入";
+  light.title = !state.lm ? "請在 LM Studio 的 Developer 頁面開啟 Server"
+    : idle ? "用到時 LM Studio 會自動載入，第一次會慢一點；如果一直失敗，請在 LM Studio 手動載入這個模型" : "";
   document.getElementById("busy").hidden = !state.busy;
 }
 
@@ -74,7 +82,7 @@ function flash(text, isError = true) {
   const box = document.getElementById("flash");
   box.replaceChildren(
     el("span", text, { className: isError ? "error" : "" }),
-    el("button", "✕", { className: "plain", title: "關閉", onclick: () => { box.hidden = true; } }),
+    el("button", "關閉", { className: "plain", onclick: () => { box.hidden = true; } }),
   );
   box.hidden = false;
 }
@@ -83,15 +91,19 @@ function errorText(text) {
   return el("p", text, { className: "error" });
 }
 
+// 筆記頁不列的檔案（見 notes.is_note），照舊用 Obsidian 打開
+const OBSIDIAN_ONLY = ["style.md", "index.md", "log.md"];
+
 function noteLink(page, text = page) {
-  return el("button", text, {
-    className: "link",
-    title: "用 Obsidian 打開",
-    onclick: async () => {
-      const r = await api("open_note", page);
-      if (!r.ok) flash(r.error);
-    },
-  });
+  if (OBSIDIAN_ONLY.includes(page)) {
+    return el("button", text, { className: "link", title: "用 Obsidian 打開", onclick: () => openInObsidian(page) });
+  }
+  return el("button", text, { className: "link", title: "在筆記頁打開", onclick: () => openNote(page) });
+}
+
+async function openInObsidian(page) {
+  const r = await api("open_note", page);
+  if (!r.ok) flash(r.error);
 }
 
 function list(items, render) {
@@ -107,31 +119,92 @@ function list(items, render) {
 // ---- 外框 ----
 
 function buildShell() {
-  const select = el("select", null, { id: "model", onchange: () => { state.model = select.value; } });
+  const select = el("select", null, { id: "model", onchange: () => { state.model = select.value; sync(); checkLm(); } });
   const label = el("label", "模型：");
   label.append(select);
   const header = el("header");
-  header.append(el("span", "處理中…", { id: "busy", hidden: true }), label, el("span", null, { id: "light" }));
+  header.append(
+    el("span", "處理中…", { id: "busy", hidden: true }), ...vaultControls(flash), label, el("span", null, { id: "light" }),
+    el("button", "?", { id: "help", title: "使用說明", onclick: () => go({ page: "help" }) }),
+  );
 
   const nav = el("nav");
   const main = el("main");
   main.append(el("p", null, { id: "flash", hidden: true }));
-  for (const [id, title, build] of PAGES) {
+  for (const [id, title, build, hidden] of PAGES) {
     const section = el("section", null, { id: "page-" + id, hidden: true });
     build(section, title);
     main.append(section);
+    if (hidden) continue;
     nav.append(el("button", title, {
       id: "nav-" + id,
-      onclick: () => { show(id); if (id === "home") refresh(); },
+      onclick: () => go({ page: id }),
     }));
   }
   document.body.replaceChildren(nav, header, main);
 }
 
+/** 右上角的 vault 名稱和「換 vault…」。對話框由 Python 端打開，頁面不傳路徑。 */
+function vaultControls(report) {
+  const name = el("span", "vault：" + state.vault.split("/").pop(), { title: state.vault });
+  const button = el("button", "換 vault…", { disabled: state.vaultLocked, onclick: () => switchVault(report) });
+  return state.vaultLocked ? [name, button, el("span", "目前由 KB_VAULT 指定", { className: "muted" })] : [name, button];
+}
+
+async function switchVault(report) {
+  const r = await api("choose_vault");
+  if (!r.ok) return report(r.error);
+  if (r.changed) location.reload(); // 沒存的預覽在 Python 端已經丟掉，整頁重新載入新的 vault
+}
+
+// ---- 上一頁／下一頁：記錄看過的頁面和筆記 ----
+
+const visits = { stack: [], pos: -1 };
+
+/** 記下新的一頁；之前按過上一頁的話，後面那段「下一頁」就丟掉。 */
+function remember(entry) {
+  const cur = visits.stack[visits.pos];
+  if (!cur || cur.page !== entry.page || cur.note !== entry.note) {
+    visits.stack = visits.stack.slice(0, visits.pos + 1);
+    visits.stack.push(entry);
+    visits.pos++;
+  }
+}
+
+function go(entry) {
+  remember(entry);
+  render(entry);
+}
+
+/** d = -1 上一頁、1 下一頁。標題列的 ‹ ›、滑鼠側鍵（都在 main.py）和 ⌘[ ⌘] 呼叫這裡。 */
+function step(d) {
+  const entry = visits.stack[visits.pos + d];
+  if (!entry) return;
+  visits.pos += d;
+  render(entry);
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey && (e.key === "[" || e.key === "]")) {
+    e.preventDefault();
+    step(e.key === "[" ? -1 : 1);
+  }
+});
+
+function render(entry) {
+  if (entry.note) return openNote(entry.note, false);
+  show(entry.page);
+  if (entry.page === "home") refresh();
+  if (entry.page === "notes") { // 每次打開都重新列，才看得到剛存的筆記；右邊回到還沒選筆記的樣子
+    loadNoteList();
+    notesPage.view.replaceChildren(el("p", "從左邊選一篇筆記。", { className: "muted" }));
+  }
+}
+
 function show(id) {
   for (const [p] of PAGES) {
     document.getElementById("page-" + p).hidden = p !== id;
-    document.getElementById("nav-" + p).classList.toggle("current", p === id);
+    document.getElementById("nav-" + p)?.classList.toggle("current", p === id);
   }
 }
 
@@ -169,12 +242,18 @@ function buildImport(section, title) {
     out.replaceChildren(el("p", "處理中…", { className: "muted" }));
     const r = await busy("import_file", f.path);
     if (!r.ok) return out.replaceChildren(errorText(r.error));
-    out.replaceChildren(el("p", `已匯入：imported/${r.name}`), el("p", r.index, { className: "muted" }));
+    const done = el("p", "已匯入：");
+    done.append(noteLink("imported/" + r.name));
+    out.replaceChildren(
+      done,
+      el("p", "現在「問問題」和「搜尋」都查得到這份檔案的內容。你的筆記沒有被改動。"),
+      el("p", r.index, { className: "muted" }),
+    );
     refresh();
   };
   const row = el("div", null, { className: "row" });
   row.append(action("選擇檔案…", go, "lm"), LM_HINT());
-  section.append(el("h1", title), el("p", "把檔案轉成 Markdown 放進 imported/，再自動更新索引。", { className: "muted" }), row, out);
+  section.append(el("h1", title), el("p", "把 PDF、Word 等檔案轉成文字存進 imported/（原檔不動），之後問問題和搜尋都查得到它。不會改動你的筆記。", { className: "muted" }), row, out);
 }
 
 function buildLint(section, title) {
@@ -207,7 +286,7 @@ function buildIndex(section, title) {
     out.replaceChildren(el("p", "處理中…", { className: "muted" }));
     const r = await busy("update_index");
     if (!r.ok) return out.replaceChildren(errorText(r.error));
-    out.replaceChildren(el("p", `共 ${r.total} 個段落：新增 ${r.new}、刪除 ${r.stale}`));
+    out.replaceChildren(el("p", r.message));
     refresh();
   };
   const row = el("div", null, { className: "row" });
@@ -215,30 +294,125 @@ function buildIndex(section, title) {
   section.append(el("h1", title), row, out);
 }
 
-function buildEval(section, title) {
-  let path = null;
-  const chip = el("span", "使用預設題目檔 eval/questions.yaml", { className: "file" });
-  const box = el("input", null, { type: "checkbox" });
-  const label = el("label");
-  label.append(box, " 也檢查回答");
-  const out = el("div");
-  const pick = async () => {
-    const f = await api("choose_file");
-    if (!f.ok) return flash(f.error);
-    if (!f.path) return;
-    path = f.path;
-    chip.textContent = path.split("/").pop();
-    chip.title = path;
-  };
-  const go = async () => {
-    out.replaceChildren(el("p", "處理中…", { className: "muted" }));
-    const r = await busy("evaluate", path, box.checked, state.model);
-    if (!r.ok) return out.replaceChildren(errorText(r.error));
-    out.replaceChildren(...r.lines.map((line) => el("div", line)));
-  };
-  const row = el("div", null, { className: "row" });
-  row.append(el("button", "選題目檔…", { onclick: pick }), chip, label, action("開始評估", go, "lm"), LM_HINT());
-  section.append(el("h1", title), row, out);
+// ---- 筆記頁：只能看，不能改 ----
+
+const notesPage = {};
+// 清單只有筆記、imported/、inbox/（Python 端已經篩過）；筆記用 vault 裡的相對路徑當名稱
+const NOTE_GROUPS = [
+  ["", "筆記"],
+  ["imported/", "匯入的檔案"],
+  ["inbox/", "原始輸入（inbox）"],
+];
+// 和 notes.in_folder 一樣不分大小寫
+const groupOf = (page) => NOTE_GROUPS.find(([prefix]) => prefix && page.toLowerCase().startsWith(prefix))?.[0] ?? "";
+
+function buildNotes(section, title) {
+  notesPage.list = el("div", null, { className: "note-list" });
+  notesPage.view = el("article", null, { className: "note-view" });
+  notesPage.view.append(el("p", "從左邊選一篇筆記。", { className: "muted" }));
+  const cols = el("div", null, { className: "notes" });
+  cols.append(notesPage.list, notesPage.view);
+  section.append(el("h1", title), cols);
+}
+
+async function loadNoteList() {
+  const r = await api("list_notes");
+  if (!r.ok) return notesPage.list.replaceChildren(errorText(r.error));
+  const groups = [];
+  for (const [prefix, name] of NOTE_GROUPS) {
+    const pages = r.pages.filter((p) => groupOf(p) === prefix);
+    if (!pages.length) continue;
+    const group = el("details", null, { open: prefix !== "inbox/" }); // inbox 通常很多篇，先收起來
+    group.append(
+      el("summary", `${name}（${pages.length}）`),
+      list(pages, (p) => el("button", p.slice(prefix.length).replace(/\.md$/, ""), {
+        className: "link", title: p, onclick: () => openNote(p),
+      })),
+    );
+    groups.push(group);
+  }
+  notesPage.list.replaceChildren(...(groups.length ? groups : [el("p", "還沒有筆記。", { className: "muted" })]));
+}
+
+/** 連結已經在 Python 端解析好：link 是路徑就能點，null 是找不到的筆記，"" 是一般文字。 */
+async function openNote(page, record = true) {
+  if (record) remember({ page: "notes", note: page });
+  if (document.getElementById("page-notes").hidden) { // 從別頁點進來：清單可能是舊的；在筆記頁裡點連結就不重列，保留展開的群組
+    show("notes");
+    loadNoteList();
+  }
+  const token = notesPage.token = (notesPage.token || 0) + 1;
+  const r = await api("read_note", page);
+  if (token !== notesPage.token) return; // 連點兩篇時，只顯示最後點的那篇
+  if (!r.ok) return notesPage.view.replaceChildren(errorText(r.error));
+  const body = el("div", null, { className: "note-body" });
+  for (const part of r.parts) {
+    if (part.link) body.append(el("button", part.text, { className: "link", title: part.link, onclick: () => openNote(part.link) }));
+    else if (part.link === null) body.append(el("span", part.text, { className: "broken", title: "找不到這篇筆記" }));
+    else body.append(document.createTextNode(part.text));
+  }
+  const obsidian = el("button", "在 Obsidian 打開", { onclick: () => openInObsidian(page) });
+  const head = el("div", null, { className: "row" });
+  head.append(el("h2", page), obsidian);
+  notesPage.view.replaceChildren(head, ...(r.summary ? [el("p", r.summary, { className: "muted" })] : []), body);
+  document.querySelector("main").scrollTop = 0; // 捲動的是 main，不是筆記本身
+}
+
+// ---- 使用說明（右上角的 ?） ----
+
+const HELP = [
+  ["開始之前", [
+    "先打開 LM Studio，在 Developer 頁面開啟 Server。右上角的燈號每 5 秒更新一次：",
+    "● 綠色「已連線・模型已載入」：可以直接用。",
+    "● 黃色「已連線・模型未載入」：用到時 LM Studio 會自動載入，第一次會慢一點。一直失敗的話，請在 LM Studio 手動載入模型。",
+    "● 紅色「LM Studio Server 沒開」：需要模型的按鈕會變灰。只在 LM Studio 裡載入模型還不夠，要在 Developer 頁面把 Server 打開，幾秒內燈號就會變。",
+  ]],
+  ["記下來", [
+    "在首頁輸入一句話，按「記下來」。AI 會列出要改哪些筆記：綠色是新增的內容，紅色是刪掉的內容。",
+    "確認沒問題再按「存檔」，不要就按「取消」。按存檔之前，不會寫入任何檔案。",
+    "和既有筆記都無關的日常小事（今天做了什麼、去了哪裡、天氣、心情），AI 會記進 vault 最上層的「日記」，段落標題是當天的日期。",
+    "AI 有時還是會判斷一句話不用記。想記下來的話，直接說要記在哪一篇，例如：記在日記：今天整天下雨。",
+    "存檔後，你原本說的話會留在 inbox/，AI 寫的每一行後面都有「來源」連結指回去。",
+  ]],
+  ["附檔", [
+    "按「附檔」選一個檔案，再按「記下來」，AI 會把檔案的重點整理進筆記。檔案很長時只會讀前面一部分。",
+    "AI 會照你打的那句話決定怎麼處理附檔，例如「記下這份會議紀錄」。不打字直接按記下來，就是請它整理重點；打一個問題（例如「我可以寫日記嗎」）它通常不會記。",
+  ]],
+  ["問問題", [
+    "輸入問題，按「問問題」。AI 只根據你的筆記回答，筆記裡沒有就會說找不到。",
+    "答案下面的「出處」是它參考了哪幾篇筆記，點了可以直接看。",
+  ]],
+  ["筆記", [
+    "vault 裡所有的 .md 都算筆記，放在哪個資料夾都可以；只有 inbox/、imported/（大小寫不同也一樣，例如 Inbox/）、. 開頭的資料夾（例如 .obsidian、.trash），和最上層的 index.md、log.md、style.md 不算。",
+    "AI 可以修改所有筆記；新建的筆記會放在相關筆記的資料夾，沒有相關的就放在 vault 最上層。",
+    "左邊列出所有筆記，點一篇就會顯示內容。這裡只能看，不能改。",
+    "內文裡的連結可以點，會跳到那一篇；要編輯的話，按「在 Obsidian 打開」。",
+  ]],
+  ["其他頁面", [
+    "搜尋：只找出相關的筆記，不讓 AI 回答。",
+    "匯入：把 PDF、Word 等檔案轉成文字存進 imported/，之後問問題和搜尋都查得到。不會改動你的筆記。",
+    "健檢：找出沒有被連結的筆記、壞掉的連結、缺少摘要的筆記；勾選 LLM 檢查還會找互相矛盾的內容。",
+    "索引：在 Obsidian 手動改過筆記之後，按「更新索引」，問問題和搜尋才找得到新的內容。用「記下來」存檔時會自動更新。",
+  ]],
+  ["上一頁／下一頁", [
+    "視窗左上角紅黃綠按鈕右邊的 ‹ ›、滑鼠的側鍵，或 ⌘[ ⌘]，都可以回到上一頁或前往下一頁。看過的筆記也算一頁。",
+  ]],
+  ["模型", [
+    "右上角可以換模型。比較大的模型通常比較會判斷，但比較慢。",
+  ]],
+];
+
+function buildHelp(section, title) {
+  section.append(el("h1", title));
+  for (const [heading, lines] of HELP) {
+    section.append(el("h3", heading), ...lines.map((line) => el("p", line, { className: "help" })));
+  }
+  section.append(
+    el("h3", "筆記放在哪裡"),
+    el("p", "你的筆記在：" + state.vault, { className: "help" }),
+    el("p", "都是一般的 Markdown 檔案，可以用 Obsidian 或任何文字編輯器打開。", { className: "help" }),
+    el("p", "按右上角的「換 vault…」可以選另一個資料夾，例如你原本的 Obsidian vault；空的資料夾也可以。終端機的 kb 指令也會跟著用這個 vault。用 KB_VAULT 指定 vault 時不能在這裡換。", { className: "help" }),
+  );
 }
 
 /** 模型選單：所有頁面共用；清單是空的（LM Studio 沒開）時只放預設模型。 */
@@ -250,10 +424,24 @@ function renderModels(s) {
   select.value = state.model;
 }
 
+/** 只更新燈號和模型選單，不重畫總覽（會蓋掉剛做完的矛盾檢查）。 */
+let checking = false; // LM Studio 卡住時，上一次還沒回來就不再送
+async function checkLm() {
+  if (state.busy || checking) return;
+  checking = true;
+  const s = await api("lm_status").finally(() => { checking = false; });
+  if (!s.ok || state.busy) return;
+  state.lm = s.lm;
+  state.loaded = s.loaded;
+  renderModels(s);
+  sync();
+}
+
 async function refresh() {
   const s = await api("status");
   if (!s.ok) return flash(s.error);
   state.lm = s.lm;
+  state.loaded = s.loaded;
   renderModels(s);
   renderOverview(s);
   sync();
@@ -261,25 +449,40 @@ async function refresh() {
 
 async function start() {
   const s = await api("status");
-  if (!s.ok) {
-    document.getElementById("loading").replaceWith(errorText(s.error));
+  if (!s.ok) { // 例如設定的 vault 被搬走：仍然可以換一個
+    const box = el("div", null, { id: "loading" });
+    const message = errorText(s.error);
+    state.vaultLocked = Boolean(s.vault_locked);
+    const row = el("div", null, { className: "row" });
+    if (!state.vaultLocked) row.append(el("button", "換 vault…", { onclick: () => switchVault((e) => { message.textContent = e; }) }));
+    box.append(message, row);
+    document.getElementById("loading").replaceWith(box);
     return;
   }
+  state.vault = s.vault;
+  state.vaultLocked = s.vault_locked;
   buildShell();
   state.lm = s.lm;
+  state.loaded = s.loaded;
   renderModels(s);
   renderOverview(s);
-  show("home");
+  go({ page: "home" });
   sync();
-  // 切回視窗時重新檢查 LM Studio；只更新燈號和模型，不重畫總覽（會蓋掉剛做完的矛盾檢查）
-  window.addEventListener("focus", async () => {
-    if (state.busy) return;
-    const s = await api("status");
-    if (!s.ok) return;
-    state.lm = s.lm;
-    renderModels(s);
-    sync();
-  });
+  // LM Studio 可能在 App 開著時才打開、載入或卸載模型；視窗的 focus 事件不一定會觸發，所以也定時查
+  window.addEventListener("focus", checkLm);
+  setInterval(checkLm, 5000);
+  // 在 Obsidian 手動改過筆記：切回視窗時和每 30 秒檢查一次，有改動就自動更新索引
+  window.addEventListener("focus", autoIndex);
+  setInterval(autoIndex, 30000);
+  autoIndex();
+}
+
+async function autoIndex() {
+  if (!state.lm || state.busy) return;
+  const r = await api("auto_index");
+  if (!r.ok || !r.message) return;
+  flash(r.message, false);
+  if (!document.getElementById("page-home").hidden) refresh();
 }
 
 // ---- 首頁 ----
@@ -293,7 +496,7 @@ function buildHome(section) {
   row.append(
     action("記下來", note, "lm"),
     action("問問題", askQuestion, "lm", "nofile"),
-    el("button", "📎 附檔", { onclick: attach }),
+    el("button", "附檔", { onclick: attach }),
     home.fileChip,
     el("span", "請先在 LM Studio 開啟 Server", { className: "lm-hint" }),
   );
@@ -312,8 +515,8 @@ function setFile(path) {
   home.fileChip.replaceChildren();
   if (path) {
     home.fileChip.append(
-      el("span", "📎 " + path.split("/").pop(), { title: path }),
-      el("button", "✕", { className: "plain", title: "移除附檔", onclick: () => setFile(null) }),
+      el("span", "附檔：" + path.split("/").pop(), { title: path }),
+      el("button", "移除", { className: "plain", onclick: () => setFile(null) }),
     );
   }
   sync();
@@ -322,7 +525,7 @@ function setFile(path) {
 /** 顯示結果；換掉或關掉結果時，沒存的預覽一併取消。 */
 function showResult(...nodes) {
   dropPreview();
-  home.result.replaceChildren(el("button", "✕", { className: "action plain close", title: "關閉", onclick: closeResult }), ...nodes);
+  home.result.replaceChildren(el("button", "關閉", { className: "action plain close", onclick: closeResult }), ...nodes);
   home.result.hidden = false;
   sync();
 }
@@ -351,12 +554,13 @@ function diffView(diff) {
 }
 
 async function note() {
-  const request = home.input.value.trim();
+  // 只附檔、沒打字：AI 是照這句話決定要不要記，所以替使用者補一句
+  const request = home.input.value.trim() || (state.file ? "幫我整理這個附檔的重點" : "");
   if (!request) return showResult(el("p", "請先輸入要記下的內容。"));
   showResult(el("p", "處理中…", { className: "muted" }));
   const r = await busy("preview_note", request, state.file, state.model);
   if (!r.ok) return showResult(errorText(r.error));
-  if (!r.id) return showResult(el("p", r.message));
+  if (!r.id) return showResult(el("p", r.message, { className: "answer" }));
   const buttons = el("div", null, { className: "row" });
   buttons.append(action("存檔", save), action("取消", closeResult));
   showResult(
@@ -423,7 +627,7 @@ function lintCard(issues, notice, open) {
 async function updateIndex() {
   const r = await busy("update_index");
   if (!r.ok) return flash(r.error);
-  flash(`索引已更新：共 ${r.total} 個段落，新增 ${r.new}、刪除 ${r.stale}`, false);
+  flash(r.message, false);
   refresh();
 }
 

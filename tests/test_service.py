@@ -182,3 +182,26 @@ def test_recent_changes_order(tmp_path):
 
 def test_recent_changes_no_log(tmp_path):
     assert recent_changes(tmp_path) == []
+
+
+def test_preview_rejects_note_changed_during_preview(vault, monkeypatch):
+    real = service._snapshot
+
+    def obsidian_saves_first(v, changes):  # Obsidian 在產生修改之後、存快照之前存檔
+        (vault / SLEEP).write_text("# 睡眠\n\n## 作息\n- Obsidian 剛改的\n", encoding="utf-8")
+        return real(v, changes)
+    monkeypatch.setattr(service, "_snapshot", obsidian_saves_first)
+    with pytest.raises(ProposeFailed):
+        preview_note(vault, "最近都 11 點睡", None, "m")
+
+
+def test_preview_diff_shows_version_that_save_compares(vault, monkeypatch):
+    monkeypatch.setattr(kb.note, "propose", lambda *a, **k: [Edit("delete", SLEEP)])
+    real = service._snapshot
+
+    def obsidian_saves_first(v, changes):  # 產生修改之後、存快照之前，Obsidian 存了新版本
+        (vault / SLEEP).write_text("# 睡眠\n\n- Obsidian 剛改的\n", encoding="utf-8")
+        return real(v, changes)
+    monkeypatch.setattr(service, "_snapshot", obsidian_saves_first)
+    p = preview_note(vault, "刪掉睡眠", None, "m")
+    assert "Obsidian 剛改的" in p.diff  # 要刪的是新版本，預覽就要顯示新版本

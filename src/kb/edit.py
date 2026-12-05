@@ -9,11 +9,22 @@ from pathlib import Path
 
 import yaml
 
-from kb.notes import split_frontmatter
+from kb.notes import is_note, md_files, split_frontmatter
 
 ACTIONS = ("create", "append", "replace", "delete")
 STYLE = "style.md"
-AI_FOLDER = "notes/private/"
+GENERATED = "由程式自動產生"
+# index.md、log.md 第三行是這兩句之一才是我們的；使用者自己的同名檔案不覆蓋、不追加
+INDEX_HEADER = f"> {GENERATED}，請勿手動編輯。"
+LOG_HEADER = f"> {GENERATED}，只會追加。"
+
+
+class SaveError(Exception):
+    """存檔寫到一半失敗。"""
+
+
+class ChangedOnDisk(Exception):
+    """寫入前發現筆記和預覽時的原文不同（Obsidian 剛存檔）。"""
 
 
 class EditError(Exception):
@@ -61,9 +72,19 @@ def check_path(e: Edit) -> None:
         if e.action not in ("append", "replace"):
             raise EditError("style.md 只能 append 或 replace")
         return
-    p = Path(e.page)
-    if p.is_absolute() or ".." in p.parts or not e.page.startswith(AI_FOLDER) or p.suffix != ".md":
-        raise EditError(f"不允許的路徑 {e.page}：AI 只能修改 {AI_FOLDER} 底下的 .md 和 {STYLE}")
+    if not is_note(e.page):
+        raise EditError(f"不允許的路徑 {e.page}：AI 只能修改筆記和 {STYLE}，"
+                        "不能動 inbox/、imported/、index.md、log.md、. 開頭的路徑和 .md 以外的檔案")
+
+
+def check_real_path(vault: Path, page: str) -> None:
+    """跟著捷徑（symlink）走到實際的檔案，再檢查一次：例如 link -> inbox 時，link/x.md 其實在 inbox/。"""
+    real, root = (vault / page).resolve(), vault.resolve()
+    if not real.is_relative_to(root):
+        raise EditError("路徑在 vault 外面")
+    rel = real.relative_to(root).as_posix()
+    if not (rel == STYLE if page == STYLE else is_note(rel)):
+        raise EditError(f"路徑實際指到 {rel}，AI 不能修改")
 
 
 SOURCE_RE = re.compile(r"[（(]\s*來源\s*[：:]\s*\[\[[^\]]*\]\]\s*[）)]")
@@ -143,7 +164,10 @@ def plan_changes(vault: Path, edits: list[Edit], source: str) -> dict[str, str |
                 raise EditError("內容含有控制字元或看不見的字元")
             if "\n" in e.summary:  # 摘要會寫進 index.md 的一行，換行會多出假的條目
                 raise EditError("summary 只能有一行")
+            if any(c in e.page for c in "\n\r\t"):  # 路徑會寫進 index.md、log.md 的一行
+                raise EditError("路徑不能有換行或 tab")
             check_path(e)
+            check_real_path(vault, e.page)
             if e.page in changes and changes[e.page] is None:
                 raise EditError("這篇在同一批修改中已經被刪除")  # 避免「先刪再建」繞過 .trash/
             text = current(e.page)
@@ -193,11 +217,15 @@ def plan_changes(vault: Path, edits: list[Edit], source: str) -> dict[str, str |
     return changes
 
 
-def render_diff(vault: Path, changes: dict[str, str | None]) -> str:
+def render_diff(vault: Path, changes: dict[str, str | None], before: dict[str, str | None] | None = None) -> str:
+    """before：每篇的原文（沒有就是 None）。給了就用它，讓 diff 和存檔時的比對是同一份原文。"""
     out = []
     for page, new in changes.items():
         f = vault / page
-        old = f.read_text(encoding="utf-8") if f.is_file() else ""
+        if before is not None:
+            old = before[page] or ""
+        else:
+            old = f.read_text(encoding="utf-8") if f.is_file() else ""
         if new is None:
             out.append(f"=== 刪除 {page}（會移到 .trash/）===\n{old}")
         else:
@@ -209,54 +237,121 @@ def render_diff(vault: Path, changes: dict[str, str | None]) -> str:
 
 def write_new(f: Path, text: str) -> None:
     f.parent.mkdir(parents=True, exist_ok=True)
-    with f.open("x", encoding="utf-8") as fh:  # inbox、imported 不覆蓋既有檔案
-        fh.write(text)
+    fh = f.open("x", encoding="utf-8")  # inbox、imported 不覆蓋既有檔案
+    try:
+        with fh:  # 關檔時才把緩衝寫出去，也可能失敗
+            fh.write(text)
+    except BaseException:  # 檔案已經建立但沒寫完：刪掉，不留殘檔
+        f.unlink(missing_ok=True)
+        raise
 
 
 def save(vault: Path, changes: dict[str, str | None], request: str, stamp: str,
-         imported: tuple[str, str] | None = None) -> None:
-    """使用者確認後才呼叫：寫入原話、附件、筆記，刪除的移到 .trash/，更新 index.md 和 log.md。"""
+         imported: tuple[str, str] | None = None, before: dict[str, str | None] | None = None) -> None:
+    """使用者確認後才呼叫：寫入原話、附件、筆記，刪除的移到 .trash/，更新 index.md 和 log.md。
+    before：預覽時的原文；每篇寫入前再比對一次，不同就全部復原。"""
     kinds = {p: "刪除" if new is None else ("修改" if (vault / p).exists() else "新增") for p, new in changes.items()}
     targets = [vault / "inbox" / f"{stamp}.md"] + ([vault / "imported" / imported[0]] if imported else [])
     if existing := [t.name for t in targets if t.exists()]:  # 先檢查，避免寫到一半才失敗
         raise FileExistsError(f"檔案已經存在，沒有寫入任何檔案：{existing}")
+    writes = targets + [vault / p for p, new in changes.items() if new is not None]
+    if blocked := [t.relative_to(vault).as_posix() for t in writes
+                   if t.is_dir() or any((vault / q).is_file() for q in t.relative_to(vault).parents)]:
+        raise FileExistsError(f"這些位置有同名的資料夾或檔案擋住，沒有寫入任何檔案：{blocked}")
     attached = f"\n附加檔案：[[imported/{Path(imported[0]).stem}]]\n" if imported else ""
-    write_new(vault / "inbox" / f"{stamp}.md", request.strip() + "\n" + attached)
-    if imported:
-        write_new(vault / "imported" / imported[0], imported[1])
-    for page, new in changes.items():
-        f = vault / page
-        if new is None:
-            dest = vault / ".trash" / page
-            if dest.exists():
-                dest = dest.with_name(f"{dest.stem}-{stamp}.md")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(f, dest)
-        else:
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(new, encoding="utf-8")
-    write_index(vault)
-    append_log(vault, stamp, kinds, imported[0] if imported else None)
+    # (檔案, 這次寫進去的內容, 復原時放回的東西)：放回 None 是刪掉、Path 是從 .trash 搬回、文字是寫回原文
+    done: list[tuple[Path, str | None, str | Path | None]] = []
+    inflight = None  # 正在寫的筆記：寫到一半失敗時，內容一定和 new 不同，仍要復原
+    try:
+        news = [(vault / "inbox" / f"{stamp}.md", request.strip() + "\n" + attached)]
+        news += [(vault / "imported" / imported[0], imported[1])] if imported else []
+        for f, text in news:
+            write_new(f, text)
+            done.append((f, text, None))
+        for page, new in changes.items():
+            f = vault / page
+            # shortcut: 比對和寫入之間仍有極短的空檔；要完全避免得鎖檔，Obsidian 不支援
+            if before is not None and _current(f) != before[page]:
+                raise ChangedOnDisk(f"預覽之後 {page} 被改動過，請重新預覽")
+            if new is None:
+                dest = vault / ".trash" / page
+                if dest.exists():
+                    dest = dest.with_name(f"{dest.stem}-{stamp}.md")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(f, dest)
+                done.append((f, None, dest))
+            else:
+                inflight = (f, new, _current(f))
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(new, encoding="utf-8")
+                done.append(inflight)
+                inflight = None
+    except Exception as err:  # 任何錯誤都先復原，再回報
+        if failed := undo(vault, done + ([inflight] if inflight else []), inflight):
+            raise SaveError(f"存檔失敗，沒辦法完全復原，請檢查這些檔案：{failed}（原因：{err}）") from err
+        raise SaveError(f"存檔失敗，已經復原，沒有改動任何檔案。原因：{err}") from err
+    try:
+        write_index(vault)
+        append_log(vault, stamp, kinds, imported[0] if imported else None)
+    except Exception as err:  # 包括既有 log.md 不是 UTF-8 的 UnicodeDecodeError
+        raise SaveError(f"筆記已經存好，但更新 index.md 或 log.md 失敗：{err}") from err
+
+
+def _current(f: Path) -> str | None:
+    return f.read_text(encoding="utf-8") if f.is_file() else None
+
+
+def undo(vault: Path, done: list, inflight) -> list[str]:
+    """把 save 寫到一半的東西改回去，回傳沒有復原的檔案。寫入後又被外部改過的不動，以免蓋掉 Obsidian 的修改。"""
+    failed = []
+    for entry in reversed(done):
+        f, wrote, back = entry
+        try:
+            if entry is not inflight and _current(f) != wrote:
+                failed.append(f.relative_to(vault).as_posix())
+            elif back is None:
+                f.unlink(missing_ok=True)
+            elif isinstance(back, Path):
+                shutil.move(back, f)
+            else:
+                f.write_text(back, encoding="utf-8")
+        except Exception:
+            failed.append(f.relative_to(vault).as_posix())
+    return failed
+
+
+def ours(f: Path) -> bool:
+    """還沒有這個檔案，或它是程式產生的。換成使用者自己的 Obsidian vault 時，裡面的 index.md 可能是手寫的目錄。"""
+    if not f.exists():
+        return True
+    lines = f.read_text(encoding="utf-8").splitlines()
+    return len(lines) > 2 and lines[2] in (INDEX_HEADER, LOG_HEADER)  # 只認程式寫的完整檔頭
+
+
+def write_generated(f: Path, text: str) -> None:
+    if ours(f):
+        f.write_text(text, encoding="utf-8")
 
 
 def write_index(vault: Path) -> None:
     """依資料夾列出所有筆記和一句話摘要。使用者手動新增或刪除的筆記也會反映出來。"""
-    lines = ["# 筆記目錄", "", "> 由程式自動產生，請勿手動編輯。"]
+    lines = ["# 筆記目錄", "", INDEX_HEADER]
     folder = None
-    notes = vault / "notes"
-    for f in sorted(notes.rglob("*.md"), key=lambda f: (f.parent, f.name)) if notes.is_dir() else []:
-        rel = f.relative_to(vault)
+    notes = [(f, Path(rel)) for f, rel in md_files(vault) if is_note(rel)]
+    for f, rel in sorted(notes, key=lambda n: (len(n[1].parts) > 1, n[1].parent.as_posix(), n[1].name)):
         if rel.parent.as_posix() != folder:
             folder = rel.parent.as_posix()
-            lines += ["", f"## {folder}", ""]
+            lines += ["", f"## {'最上層' if folder == '.' else folder}", ""]
         summary = split_frontmatter(f.read_text(encoding="utf-8"))[0].get("summary", "")
         lines.append(f"- [[{rel.with_suffix('').as_posix()}]]" + (f"：{summary}" if summary else ""))
-    (vault / "index.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_generated(vault / "index.md", "\n".join(lines) + "\n")
 
 
 def append_log(vault: Path, stamp: str, kinds: dict[str, str], imported_name: str | None) -> None:
     f = vault / "log.md"
-    lines = [] if f.exists() else ["# 變動紀錄", "", "> 由程式自動產生，只會追加。", ""]
+    if not ours(f):
+        return
+    lines = [] if f.exists() else ["# 變動紀錄", "", LOG_HEADER, ""]
     lines += [f"## {stamp}", f"- 原話：[[inbox/{stamp}]]"]
     if imported_name:
         lines.append(f"- 附加檔案：[[imported/{Path(imported_name).stem}]]")

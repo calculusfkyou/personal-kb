@@ -93,10 +93,17 @@ def preview_note(vault: Path, request: str, file: Path | None, model: str, *,
         return None
 
     before = _snapshot(vault, changes)
+    diff = render_diff(vault, changes, before)  # 使用者看到的、存檔時比對的，是同一份原文
+    try:  # 產生修改之後、存快照之前筆記剛好被改：快照就不是修改的基準，存檔時比對不出來
+        same = plan_changes(vault, edits, f"inbox/{stamp}") == changes
+    except EditError:
+        same = False
+    if not same:
+        raise ProposeFailed("產生預覽時筆記剛好被改動，請再試一次。")
     kinds = {p: "刪除" if new is None else ("修改" if before[p] is not None else "新增") for p, new in changes.items()}
     if "style.md" in changes:
         notices.append("注意：這次會修改 style.md，它會影響之後每一次 AI 寫的筆記。")
-    return Preview(request, stamp, changes, before, kinds, render_diff(vault, changes), imported, notices)
+    return Preview(request, stamp, changes, before, kinds, diff, imported, notices)
 
 
 def save_note(vault: Path, p: Preview) -> None:
@@ -105,7 +112,7 @@ def save_note(vault: Path, p: Preview) -> None:
 
     if _snapshot(vault, p.changes) != p.before:  # 直接寫入會蓋掉在 Obsidian 的修改
         raise ChangedSincePreview("預覽之後這些筆記被改動過，沒有寫入任何檔案。請重新執行 kb note。")
-    save(vault, p.changes, p.request, p.stamp, p.imported)
+    save(vault, p.changes, p.request, p.stamp, p.imported, p.before)
 
 
 def lint(vault: Path, use_llm: bool, model: str) -> tuple[list[str], str | None]:

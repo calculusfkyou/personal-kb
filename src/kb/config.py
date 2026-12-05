@@ -1,12 +1,37 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 
 # src/kb/config.py 往上兩層就是專案根目錄
 ROOT = Path(__file__).resolve().parents[2]
-# 可以用環境變數 KB_VAULT 指定其他 vault 資料夾
-VAULT = Path(os.environ.get("KB_VAULT", ROOT / "vault"))
 DATA = ROOT / "data"
+
+
+def vault_from_env() -> bool:
+    return bool(os.environ.get("KB_VAULT"))
+
+
+def load_vault() -> Path:
+    """環境變數 KB_VAULT > data/settings.json 的 "vault" > 專案裡的 vault/。CLI 和 App 共用。"""
+    if vault_from_env():
+        return Path(os.environ["KB_VAULT"])
+    try:
+        vault = json.loads((DATA / "settings.json").read_text(encoding="utf-8")).get("vault")
+    except (OSError, ValueError, AttributeError):  # 沒有或壞掉的設定檔當作沒有設定，程式照樣能啟動
+        vault = None
+    return Path(vault) if isinstance(vault, str) and vault else ROOT / "vault"
+
+
+def save_vault(vault: Path) -> None:
+    """寫進設定檔並立刻生效；其他模組都在呼叫時才讀 VAULT，所以不必重開程式。"""
+    global VAULT
+    DATA.mkdir(parents=True, exist_ok=True)
+    (DATA / "settings.json").write_text(json.dumps({"vault": str(vault)}, ensure_ascii=False) + "\n", encoding="utf-8")
+    VAULT = vault
+
+
+VAULT = load_vault()
 
 
 def chroma_dir(vault: Path) -> Path:

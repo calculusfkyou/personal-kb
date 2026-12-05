@@ -6,7 +6,8 @@ import jieba
 
 from pathlib import Path
 
-from kb.config import VAULT, chroma_dir
+import kb.config
+from kb.config import chroma_dir
 from kb.llm import allowed, embed
 from kb.notes import load_chunks
 
@@ -24,8 +25,8 @@ def chunk_id(path: str, text: str) -> str:
     return hashlib.sha256(f"{path}\n{text}".encode()).hexdigest()[:16]
 
 
-def collection(vault: Path = VAULT):
-    client = chromadb.PersistentClient(path=str(chroma_dir(vault)))
+def collection(vault: Path | None = None):
+    client = chromadb.PersistentClient(path=str(chroma_dir(vault or kb.config.VAULT)))
     # embedding_function=None：不用 Chroma 內建的英文模型，向量由我們自己提供
     return client.get_or_create_collection(
         "notes", embedding_function=None, configuration={"hnsw": {"space": "cosine"}}
@@ -53,7 +54,7 @@ def build_index() -> tuple[int, int, int]:
         col.delete(ids=stale)
     return len(chunks), len(new), len(stale)
 
-def pending_notes(vault: Path = VAULT) -> list[str]:
+def pending_notes(vault: Path | None = None) -> list[str]:
     """還沒同步進索引的筆記路徑：有新段落、或索引裡還留著過期段落的。不呼叫模型。"""
     now = {chunk_id(c.path, c.text): c.path for c in allowed(load_chunks(vault))}
     got = collection(vault).get(include=["metadatas"])

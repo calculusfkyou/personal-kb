@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from kb.edit import Edit, EditError, plan_changes, render_diff, save, write_index
+from kb.edit import Edit, EditError, check_path, plan_changes, render_diff, save, write_index
 from kb.notes import split_frontmatter
 
 SRC = "inbox/S"
@@ -200,12 +200,27 @@ def test_delete_marks_none(vault):
 
 
 @pytest.mark.parametrize("page", [
-    "notes/private/../shared/x.md", "/etc/x.md", "notes/private/x.txt",
-    "notes/shared/x.md", "index.md", "log.md", "inbox/x.md", "imported/x.md",
+    "notes/private/../shared/x.md", "../x.md", "/etc/x.md", "notes/private/x.txt", "x",
+    "index.md", "log.md", "inbox/x.md", "imported/x.md", ".trash/x.md", ".obsidian/x.md", "a/.obsidian/x.md",
+    "Inbox/x.md", "INDEX.md", "Style.md",  # macOS 的檔案系統不分大小寫
 ])
 def test_rejects_bad_paths(vault, page):
     with pytest.raises(EditError):
+        check_path(Edit("create", page, "x", summary="s"))
+    with pytest.raises(EditError):
         plan_changes(vault, [Edit("create", page, "x", summary="s")], SRC)
+
+
+@pytest.mark.parametrize("page", ["日記.md", "專案/a.md", "notes/private/a.md", "notes/shared/a.md", "a/b/c.md"])
+def test_allows_any_note(vault, page):
+    check_path(Edit("create", page, "x", summary="s"))
+    assert page in plan_changes(vault, [Edit("create", page, "# x", summary="s")], SRC)
+
+
+def test_rejects_symlink_outside_vault(vault, tmp_path_factory):
+    (vault / "捷徑").symlink_to(tmp_path_factory.mktemp("outside"))
+    with pytest.raises(EditError, match="vault 外面"):
+        plan_changes(vault, [Edit("create", "捷徑/x.md", "x", summary="s")], SRC)
 
 
 def test_style_rules(vault):
@@ -220,7 +235,7 @@ def test_one_bad_edit_rejects_batch(vault):
     with pytest.raises(EditError, match="第 2 項"):
         plan_changes(vault, [
             Edit("append", SLEEP, "- ok", section="作息"),
-            Edit("create", "notes/shared/x.md", "x", summary="s"),
+            Edit("create", "inbox/x.md", "x", summary="s"),
         ], SRC)
     assert snapshot(vault) == before
 
@@ -266,3 +281,160 @@ def test_save_keeps_older_trash(vault):
 def test_write_index_lists_notes_without_summary(vault):
     write_index(vault)
     assert "- [[notes/private/睡眠]]" in (vault / "index.md").read_text(encoding="utf-8")
+
+
+def test_write_index_lists_top_level_not_imported(vault):
+    for rel in ("日記.md", "imported/講義.md", "inbox/S.md", "style.md"):
+        (vault / rel).parent.mkdir(parents=True, exist_ok=True)
+        (vault / rel).write_text("x\n", encoding="utf-8")
+    write_index(vault)
+    index = (vault / "index.md").read_text(encoding="utf-8")
+    assert "## 最上層\n\n- [[日記]]" in index and index.index("[[日記]]") < index.index("[[notes/private/睡眠]]")
+    assert "講義" not in index and "inbox" not in index and "style" not in index
+
+
+def test_users_own_index_and_log_untouched(vault):
+    (vault / "index.md").write_text("# 我的目錄\n- [[睡眠]]\n", encoding="utf-8")
+    (vault / "log.md").write_text("# 我的日誌\n", encoding="utf-8")
+    save(vault, {SLEEP: None}, "刪掉", "S")
+    assert (vault / "index.md").read_text(encoding="utf-8") == "# 我的目錄\n- [[睡眠]]\n"
+    assert (vault / "log.md").read_text(encoding="utf-8") == "# 我的日誌\n"
+    assert (vault / ".trash" / SLEEP).is_file()  # 筆記本身照常處理
+
+
+def test_generated_index_and_log_still_updated(vault):
+    save(vault, {}, "第一次", "S1")
+    (vault / SLEEP).unlink()
+    save(vault, {}, "第二次", "S2")
+    assert "睡眠" not in (vault / "index.md").read_text(encoding="utf-8")
+    assert "[[inbox/S2]]" in (vault / "log.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("page", ["a\n- [[假]]：x.md", "a\rb.md", "a\tb.md"])
+def test_rejects_page_with_newline_or_tab(vault, page):
+    with pytest.raises(EditError):  # \r 本來就被控制字元檢查擋下
+        plan_changes(vault, [Edit("create", page, "x", summary="s")], SRC)
+
+
+def test_rejects_symlink_into_inbox(vault):
+    (vault / "inbox").mkdir()
+    (vault / "link").symlink_to(vault / "inbox")
+    with pytest.raises(EditError, match="inbox/x.md"):
+        plan_changes(vault, [Edit("create", "link/x.md", "x", summary="s")], SRC)
+
+
+def test_save_checks_blocked_paths_before_writing(vault):
+    (vault / "b.md").mkdir()
+    (vault / "c").write_text("檔案", encoding="utf-8")
+    before = (vault / SLEEP).read_text(encoding="utf-8")
+    for page in ("b.md", "c/d.md"):
+        with pytest.raises(FileExistsError, match=page):
+            save(vault, {SLEEP: "新的", page: "x"}, "x", "S")
+    assert (vault / SLEEP).read_text(encoding="utf-8") == before
+    assert not (vault / "inbox").exists()
+
+
+def test_index_marker_only_counts_in_header(vault):
+    from kb.edit import GENERATED, write_index
+    mine = "# 我的目錄\n\n" + "\n" * 5 + f"- 這段在說「{GENERATED}」的檔案\n"
+    (vault / "index.md").write_text(mine, encoding="utf-8")
+    write_index(vault)
+    assert (vault / "index.md").read_text(encoding="utf-8") == mine
+
+
+@pytest.mark.parametrize("first", ["新的內容", None])
+def test_save_rolls_back_when_a_write_fails(vault, monkeypatch, first):
+    from kb.edit import SaveError
+    before = (vault / SLEEP).read_text(encoding="utf-8")
+    real = Path.write_text
+
+    def fail_on_b(self, *a, **k):
+        if self.name == "b.md":
+            raise PermissionError("沒有權限")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "write_text", fail_on_b)
+    with pytest.raises(SaveError, match="已經復原"):
+        save(vault, {SLEEP: first, "b.md": "x"}, "x", "S")
+    assert (vault / SLEEP).read_text(encoding="utf-8") == before
+    assert not (vault / "b.md").exists() and not (vault / "inbox/S.md").exists()
+    assert not any((vault / ".trash").rglob("*.md"))
+
+
+def test_index_marker_must_be_exact_header(vault):
+    from kb.edit import GENERATED, write_index
+    mine = f"# 我的目錄\n\n> {GENERATED}的目錄我不用，這是手寫的\n"
+    (vault / "index.md").write_text(mine, encoding="utf-8")
+    write_index(vault)
+    assert (vault / "index.md").read_text(encoding="utf-8") == mine
+
+
+def test_save_rolls_back_when_note_changed_before_write(vault):
+    from kb.edit import SaveError
+    (vault / SLEEP).write_text("Obsidian 剛存的", encoding="utf-8")
+    with pytest.raises(SaveError, match="被改動過"):
+        save(vault, {"a.md": "新的", SLEEP: "AI 的版本"}, "x", "S", before={"a.md": None, SLEEP: "預覽時的原文"})
+    assert (vault / SLEEP).read_text(encoding="utf-8") == "Obsidian 剛存的"
+    assert not (vault / "a.md").exists() and not (vault / "inbox/S.md").exists()
+
+
+def test_save_removes_half_written_attachment(vault):
+    from kb.edit import SaveError
+    with pytest.raises(SaveError, match="已經復原"):
+        save(vault, {}, "x", "S", imported=("講義.md", "壞掉的字\ud800"))  # 單獨的 surrogate 寫到一半會失敗
+    assert not (vault / "imported/講義.md").exists() and not (vault / "inbox/S.md").exists()
+
+
+def test_save_reports_notes_saved_when_log_fails(vault):
+    from kb.edit import SaveError
+    (vault / "log.md").mkdir()
+    with pytest.raises(SaveError, match="筆記已經存好"):
+        save(vault, {"a.md": "新的"}, "x", "S")
+    assert (vault / "a.md").read_text(encoding="utf-8") == "新的"
+
+
+def test_undo_keeps_external_edit_made_after_our_write(vault, monkeypatch):
+    from kb.edit import SaveError
+    (vault / "b.md").write_text("Obsidian 改過的 b", encoding="utf-8")
+    real = Path.write_text
+
+    def obsidian_edits_a_after_us(self, text, *a, **k):
+        real(self, text, *a, **k)
+        if self.name == "a.md" and text == "AI 版":
+            real(self, "Obsidian 版", *a, **k)
+    monkeypatch.setattr(Path, "write_text", obsidian_edits_a_after_us)
+    with pytest.raises(SaveError, match="a.md"):
+        save(vault, {"a.md": "AI 版", "b.md": "x"}, "x", "S", before={"a.md": None, "b.md": "預覽時的 b"})
+    assert (vault / "a.md").read_text(encoding="utf-8") == "Obsidian 版"
+    assert not (vault / "inbox/S.md").exists()
+
+
+def test_write_new_cleans_up_when_close_fails(vault, monkeypatch):
+    from kb.edit import SaveError
+    real_open = Path.open
+
+    class FailsOnClose:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def write(self, text):
+            self.fh.write(text[:1])
+
+        def __exit__(self, *exc):
+            self.fh.close()
+            raise OSError("關檔時磁碟滿了")
+    monkeypatch.setattr(Path, "open", lambda self, mode="r", *a, **k:
+                        FailsOnClose(real_open(self, mode, *a, **k)) if mode == "x" else real_open(self, mode, *a, **k))
+    with pytest.raises(SaveError, match="已經復原"):
+        save(vault, {}, "原話", "S")
+    assert not (vault / "inbox/S.md").exists()
+
+
+def test_save_reports_notes_saved_when_log_is_not_utf8(vault):
+    from kb.edit import SaveError
+    (vault / "log.md").write_bytes(b"\xff\xfe")
+    with pytest.raises(SaveError, match="筆記已經存好"):
+        save(vault, {"a.md": "新的"}, "x", "S")
+    assert (vault / "a.md").read_text(encoding="utf-8") == "新的"
